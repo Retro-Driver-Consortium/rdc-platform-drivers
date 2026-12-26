@@ -1,0 +1,3 @@
+resident_end 8862
+core_bytes 119790
+driver_bytes 18240

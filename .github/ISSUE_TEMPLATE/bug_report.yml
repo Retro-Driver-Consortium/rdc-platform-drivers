@@ -1,0 +1,136 @@
+name: Bug report
+description: Something does not work, or the machine crashes
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. These are hobby drivers for operating systems
+        that left support long ago, so bugs are expected - what makes a
+        report useful is being able to tell your machine apart from everybody
+        else's.
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - MS-DOS
+        - FreeDOS
+        - Windows 1.x or 2.x
+        - Windows 3.x, real or standard mode
+        - Windows 3.x, 386 enhanced mode
+        - Windows 95
+        - Windows 98
+        - Windows ME
+        - Windows NT 3.1
+        - Windows NT 3.5
+        - Windows NT 3.51
+        - Windows NT 4.0
+        - Windows 2000
+        - Windows XP, 32-bit
+        - Windows XP x64
+        - Other / not sure
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Driver version
+      description: The version of the driver or release you installed, for example the version of PLAT.VXD, PLAT.386 or the .sys image. Leave it blank if you do not know it.
+      placeholder: "e.g. 0.2.0.0"
+    validations:
+      required: false
+
+  - type: input
+    id: machine
+    attributes:
+      label: Machine make and model
+      description: As specific as you can - the controller and the touch pad follow the machine. Name any other maker's driver for the same hardware that was on the machine before.
+      placeholder: "Dell Latitude D800 / ThinkPad X1 Carbon / self-built, B650M board"
+    validations:
+      required: true
+
+  - type: input
+    id: controller
+    attributes:
+      label: Controller (PCI vendor:device)
+      description: The I2C, SMBus or PS/2 controller the problem is about. Device Manager shows it on the Details page where available. Leave it blank if you do not know it.
+      placeholder: "8086:9D60"
+    validations:
+      required: false
+
+  - type: input
+    id: acpi
+    attributes:
+      label: ACPI ID of the I2C device
+      description: For a HID over I2C device, its ACPI ID, as the hardware ID in Device Manager shows it. Leave it blank if you do not know it or the device is not on I2C.
+      placeholder: "e.g. SYNA3602"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: What the problem is about
+      options:
+        - Installing or uninstalling (PLATINST, PLATUNIN, Have Disk, REG files)
+        - HID over I2C touch pad, touch screen, pen or keyboard
+        - SMBus touch pad
+        - PS/2 mouse or touch pad
+        - PCI resources above 4 GB (win4g, platrel)
+        - DOS driver (PLATDRV.SYS)
+        - Windows 3.x or 1.x/2.x mouse driver
+        - Settings
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: |
+        What you did, what you expected, and what the machine did instead. If a
+        specific device is involved, say what it is (a touch pad, a touch
+        screen, a keyboard), who makes it, and whether it works with the
+        driver that Windows brings. If Device Manager shows a problem code on the
+        controller or the device, give it. For an install problem, say which
+        step or message it stopped on.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: How to reproduce it
+      description: Step by step, from a fresh boot if you can. Say whether it happens every time or only sometimes.
+    validations:
+      required: true
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or photos
+      description: |
+        Drag images in here. **A photo of the screen taken with a phone is fine and is
+        often the only thing possible** - a machine that has crashed cannot take a
+        screenshot. Useful shots: the crash or blue screen in full, the
+        installer's message, and the device's Properties page in Device
+        Manager (including any error code).
+    validations:
+      required: false
+
+  - type: textarea
+    id: settings
+    attributes:
+      label: Settings you changed (optional)
+      description: |
+        Any option you gave the driver: the PLATDRV.SYS line in CONFIG.SYS, the
+        [PLATDRV] Options= line in SYSTEM.INI, or the values you set under the
+        service's Parameters key on Windows NT. Remove anything private
+        before you post.
+    validations:
+      required: false

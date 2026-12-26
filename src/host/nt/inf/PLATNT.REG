@@ -1,0 +1,30 @@
+REGEDIT4
+; PLATNT.REG - register the development I2C provider on Windows NT 4.0.
+; On NT 3.x use this file as a value list in Regedt32.
+; See docs/using/platnt.md for the development install.
+; The service is Type 1, Start 1 (system start), ErrorControl 1, Group Base.
+; To restore a driver parameter's built-in default, remove the registry
+; value or set it explicitly to the default shown below.
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\platnt]
+"Type"=dword:00000001
+"Start"=dword:00000001
+"ErrorControl"=dword:00000001
+"Group"="Base"
+"ImagePath"="System32\\drivers\\platnt.sys"
+
+[HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Services\platnt\Parameters]
+; I2cHid: 0 off, 1 (default) firmware targets and legacy fallback addresses,
+; 2 firmware targets only. Modes 1 and 2 match the same controllers.
+"I2cHid"=dword:00000001
+"I2cHidAml"=dword:00000001
+"I2cHidGpio"=dword:00000001
+; PciReloc: 0 move nothing, 1 (default) only the BARs of functions the host
+; drives, 2 relocate every device first (WINUSB's behaviour)
+"PciReloc"=dword:00000001
+; BootWaitMs: boot-time service interval in milliseconds (1500 by default).
+"BootWaitMs"=dword:000005dc
+; ClockCheck: 1 calibrates the HAL tick against the real-time clock when available.
+"ClockCheck"=dword:00000001
+; DebugLevel: 1 errors, 2 info (default), 3 debug, 4 trace
+"DebugLevel"=dword:00000002

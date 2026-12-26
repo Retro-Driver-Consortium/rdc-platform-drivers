@@ -1,0 +1,1592 @@
+/* Exercise the shipped resolver and AML namespace checks with live PCI
+   configuration and ACPI tables supplied by the test. */
+#include "tp.h"
+#include "pciraw.h"
+#undef ACPI_H
+#undef I2CBUS_H
+#include "../../../core/i2cbus.h"
+
+volatile int i2c_busy;
+static struct pcidev config[5];
+static int nconfig, scan_full, maps, writes, bad_component;
+static u32 registers[0x1000 / 4], intel_registers[0x1000 / 4], psat_reg = 3;
+static int psat_maps, legacy_open;
+static u32 comp_version = 0x3131332A;            /* IC_COMP_VERSION the stub controller reports */
+
+static void *plat_mmio(u32 phys, u32 len)
+{
+    if (len == 4) {
+        psat_maps++;
+        return &psat_reg;
+    }
+    if (phys < 0xF0000000UL || len != sizeof(registers)) return NULL;
+    maps++;
+    if (phys == 0xF1405000) {
+        intel_registers[0xFC / 4] = 0x44570140;
+        return intel_registers;
+    }
+    memset(registers, 0, sizeof(registers));
+    if (!bad_component) registers[0xFC / 4] = 0x44570140;
+    registers[0xF8 / 4] = comp_version;
+    return registers;
+}
+static int pci_scan(struct pcidev *out, int max)
+{
+    if (scan_full) return max;
+    memcpy(out, config, nconfig * sizeof(*out));
+    return nconfig;
+}
+int PLAT_CALL pci_fill(struct pcidev *out, int bus, int dev, int fn)
+{
+    int i;
+    for (i = 0; i < nconfig; i++) {
+        if (config[i].bus != bus || config[i].dev != dev || config[i].fn != fn) continue;
+        *out = config[i];
+        return 0;
+    }
+    return -1;
+}
+static u16 lpc_id;                              /* the device id of the LPC bridge at 1F.0 */
+plat_u16 PLAT_CALL pci_rd16(int bus, int dev, int fn, int off)
+{ (void)bus; (void)fn; return (dev == 0x1F && off == 2) ? lpc_id : 0; }
+static void pci_wr16(int bus, int dev, int fn, int off, u16 v)
+{ (void)bus; (void)dev; (void)fn; (void)off; (void)v; writes++; }
+void PLAT_CALL pci_enable(struct pcidev *p, int mem, int io, int master)
+{ (void)p; (void)mem; (void)io; (void)master; writes++; }
+static void pci_intx(struct pcidev *p, int on) { (void)p; (void)on; writes++; }
+static int pci_find_cap(struct pcidev *p, u8 id) { (void)p; (void)id; return 0; }
+static u32 pci_bar_mem(struct pcidev *p, int bar, u32 *size)
+{
+    (void)size;
+    CHECK(legacy_open, "owner mode used the relocating BAR helper");
+    return legacy_open ? p->bar[bar] : 0;
+}
+
+#include "../../../core/acpi.c"
+#include "../../../core/acpigpio.c"
+
+#include "i2c_result.h"
+
+static int trace_on, trace_rx, trace_stop, trace_loss, trace_count, trace_accesses, trace_stall;
+static u32 trace_cmd[4], trace_speed[4], trace_abort;
+static void trace_revoke(void);
+static void trace_compete(void);
+static int clock_case, clock_expired, raw_reads;
+static unsigned deadline_elapsed;
+static int hold_master, holding, abort_writes, abort_reads, abort_clears;
+static int omit_hold_interrupt, rx_delay, rx_polls;
+static int last_command, early_stop, late_rx, late_abort, stream_rx, grant_revoked;
+static int activity_bits, tx_pending, stopped_active, setup_status_reads, deadline_rx_reads;
+static int unregister_pending, scoped_revoked;
+static const struct i2c_client scoped_client;
+static u32 transfer_flags = 0x200;
+static void (*on_transfer_enable)(void);
+static void (*on_poll_complete)(void);
+
+static u32 transfer_irq_save(void)
+{
+    u32 flags = transfer_flags;
+    transfer_flags = 0;
+    return flags;
+}
+
+static void transfer_irq_restore(u32 flags)
+{
+    transfer_flags = flags;
+    if (flags && on_transfer_enable) {
+        void (*callback)(void) = on_transfer_enable;
+        on_transfer_enable = NULL;
+        callback();
+    }
+    if (flags && unregister_pending) {
+        unregister_pending = 0;
+        transfer_flags = 0;
+        i2cif_get()->unregister_client(&scoped_client);
+        scoped_revoked = 1;
+        transfer_flags = flags;
+    }
+}
+static int active_reads, disable_reads, disable_writes, trace_writes, timing_writes;
+static int compete, idle_observed, disabled_observed;
+
+static int interrupt_transfer, retired_accesses, bar_retired;
+static struct i2cbus *interrupted_bus;
+static u32 transfer_ms(void);
+
+static u32 read_register(u8 *reg)
+{
+    if (bar_retired) retired_accesses++;
+    if (trace_on) {
+        trace_accesses++;
+        if (scoped_revoked)
+            CHECK(reg == (u8 *)registers + 0x70 || reg == (u8 *)registers + 0x74 ||
+                  reg == (u8 *)registers + 0x9C || reg == (u8 *)registers + 0x34 ||
+                  reg == (u8 *)registers + 0x6C || reg == (u8 *)registers + 0x54,
+                  "F only controller recovery reads after unregister");
+        if (reg == (u8 *)registers + 0x6C && (registers[0x6C / 4] & 2)) {
+            if (++abort_reads == 1) return 3;
+            registers[0x6C / 4] = 1;
+            holding = 0;
+        }
+        if (reg == (u8 *)registers + 0x54) {
+            CHECK(!(registers[0x6C / 4] & 2), "F waits for ABORT before clearing it");
+            abort_clears++;
+        }
+        if (reg == (u8 *)registers + 0x74) {
+            if (tx_pending) { tx_pending--; return 1; }
+            if (holding && trace_stall) return 256;
+            if (early_stop == 2 && trace_count) {
+                early_stop = 1;
+                return 256;
+            }
+        }
+        if (reg == (u8 *)registers + 0x70) {
+            if (!trace_count) setup_status_reads++;
+            if (active_reads) {
+                if (compete) {
+                    compete = 0;
+                    trace_compete();
+                }
+                if (active_reads > 0) active_reads--;
+                return activity_bits;
+            }
+            if (holding) return 0x21;
+            if (stopped_active && last_command) {
+                stopped_active--;
+                return 0x21;
+            }
+            if (last_command && late_abort) trace_abort = 0x1000;
+            idle_observed = 1;
+        }
+        if (reg == (u8 *)registers + 0x9C && !registers[0x6C / 4]) {
+            if (disable_reads) {
+                if (disable_reads > 0) disable_reads--;
+                return 1;
+            }
+            disabled_observed = 1;
+        }
+        if (reg == (u8 *)registers + 0x34) {
+            if (clock_case == 2 && last_command) {
+                if (!raw_reads++) return 0;
+                clock_expired = 1;
+            }
+            if (clock_case == 4 && last_command) clock_expired = 1;
+            if (late_rx && last_command) { trace_rx++; late_rx = 0; }
+            return (holding && !omit_hold_interrupt ? 0x2000 : 0) |
+                   (trace_abort && trace_count ? 0x40 : 0) |
+                   ((trace_stop && last_command) || (early_stop && trace_count) ? 0x200 : 0);
+        }
+        if (reg == (u8 *)registers + 0x78) {
+            if (clock_case == 4 && clock_expired) deadline_rx_reads++;
+            rx_polls++;
+            if (rx_polls <= rx_delay) return 0;
+            if (rx_delay) clock_expired = 1;
+            return trace_rx;
+        }
+        if (reg == (u8 *)registers + 0x80) return trace_abort;
+        if (reg == (u8 *)registers + 0x10) { trace_rx--; return 0xA5; }
+    }
+    if (reg == (u8 *)registers + 0x9C) return registers[0x6C / 4];
+    return *(volatile u32 *)reg;
+}
+
+static void write_register(u8 *reg, u32 value)
+{
+    if (bar_retired) retired_accesses++;
+    *(volatile u32 *)reg = value;
+    if (!trace_on) return;
+    trace_accesses++;
+    trace_writes++;
+    if (scoped_revoked)
+        CHECK(reg == (u8 *)registers + 0x6C && (value == 0 || value == 3),
+              "F only controller recovery writes after unregister");
+    if (reg == (u8 *)registers) {
+        timing_writes++;
+        CHECK(idle_observed && disabled_observed && !registers[0x6C / 4],
+              "F timing write requires idle and confirmed disable");
+    }
+    if (reg == (u8 *)registers + 0x10) {
+        if (stream_rx && (value & 0x100)) {
+            CHECK(trace_rx < stream_rx, "F read queue stays within RX depth");
+            trace_rx++;
+        }
+        last_command = (value & 0x200) != 0;
+        holding = hold_master && !last_command;
+        if (trace_count < 4) {
+            trace_cmd[trace_count] = value;
+            trace_speed[trace_count] = registers[0] & 6;
+        }
+        trace_count++;
+        if (clock_case == 1) clock_expired = 1;
+        if (trace_loss == 2) trace_revoke();
+        if (trace_loss == 4 && trace_count == 1) unregister_pending = 1;
+    } else if (reg == (u8 *)registers + 0x6C) {
+        if (!value) {
+            CHECK(!active_reads, "F idle precedes disable");
+            CHECK(!holding, "F held master aborts before disable");
+            holding = 0;
+            disabled_observed = 0;
+            disable_writes++;
+        } else if (value == 3) abort_writes++;
+        else if (trace_loss == 1) trace_revoke();
+        else if (trace_loss == 3) unregister_pending = 1;
+    }
+}
+
+#undef RD32
+#undef WR32
+#define RD32(p) read_register(p)
+#define WR32(p, v) write_register(p, v)
+#define irq_save transfer_irq_save
+#define irq_restore transfer_irq_restore
+#define plat_ms transfer_ms
+#include "../../../core/dwi2c.c"
+#undef plat_ms
+
+/* Use the shipped provider with an ACK-only catalog and no GPIO resources. */
+#define inventory foreign_inventory
+#if PLAT_ACPI_IDENT_ENABLED
+u8 i2c_cached_identity(int i) { (void)i; return ACPI_IDENT_NONE; }
+#endif
+#include "../../../core/i2cif.c"
+#undef inventory
+#undef irq_restore
+#undef irq_save
+
+int i2c_intree_held(void) { return 0; }
+int i2c_cached_devices(void) { return 0; }
+u32 i2c_cached_native_owner(int i) { (void)i; return I2C_OWN_UNKNOWN; }
+u32 i2c_cached_speed(int i, unsigned j) { (void)i; (void)j; return 0; }
+void i2c_cached_device(int i, struct acpi_hidi2c *out) { (void)i; (void)out; }
+int i2c_cached_route(int i, unsigned j, u32 *owner, u32 *key)
+{ (void)i; (void)j; (void)owner; (void)key; return 0; }
+int i2c_address_attached(struct i2cbus *bus, u8 addr) { (void)bus; (void)addr; return 0; }
+int gpio_get(const char *path, u16 pin) { (void)path; (void)pin; return -1; }
+int gpio_set(const char *path, u16 pin, int val) { (void)path; (void)pin; (void)val; return -1; }
+int gpio_grant_prepare(struct gpio_grant *grant, const struct gpio_pin_resource *pin,
+                       u32 generation, gpio_grant_live live, void *ctx)
+{ (void)grant; (void)pin; (void)generation; (void)live; (void)ctx; return PLAT_I2C_NO_TARGET; }
+int gpio_grant_access(const struct gpio_grant *grant, u32 generation, u8 op,
+                      u8 *value, gpio_grant_live live, void *ctx)
+{ (void)grant; (void)generation; (void)op; (void)value; (void)live; (void)ctx; return PLAT_I2C_NOT_READY; }
+void gpio_grant_drop(struct gpio_grant *grant) { (void)grant; }
+
+static const struct i2c_client scoped_client = {NULL, NULL, NULL, NULL, NULL};
+
+static void trace_revoke(void)
+{
+    i2c_bus_revoke(interrupted_bus->owner);
+    bar_retired = 1;
+}
+
+static void trace_reset(int rx, int stop, int loss)
+{
+    trace_count = trace_accesses = retired_accesses = bar_retired = 0;
+    trace_rx = rx;
+    trace_stop = stop;
+    trace_loss = loss;
+    trace_abort = 0;
+    scoped_revoked = unregister_pending = 0;
+    clock_case = clock_expired = raw_reads = 0;
+    deadline_elapsed = 20;
+    hold_master = holding = abort_writes = abort_reads = abort_clears = 0;
+    omit_hold_interrupt = rx_delay = rx_polls = 0;
+    last_command = early_stop = late_rx = late_abort = stream_rx = grant_revoked = 0;
+    activity_bits = 1;
+    tx_pending = stopped_active = setup_status_reads = deadline_rx_reads = 0;
+    idle_observed = disabled_observed = 0;
+    active_reads = disable_reads = disable_writes = trace_writes = timing_writes = 0;
+}
+
+static void trace_compete(void)
+{
+    u8 byte = 0x62;
+    int before = trace_writes;
+    CHECK(i2c_xfer(interrupted_bus, 0x16, &byte, 1, NULL, 0) == I2C_XFER_BUSY &&
+          trace_writes == before, "F competing native transfer cannot write during setup");
+}
+
+static int trace_grant_live(void *ctx)
+{
+    (void)ctx;
+    return !grant_revoked;
+}
+
+static void revoke_trace_grant(void)
+{
+    grant_revoked = 1;
+}
+
+static void check_transfer_trace(void)
+{
+    struct i2cbus *bus = &owned[0];
+    struct i2c_dw_outcome out;
+    struct i2c_dw_grant grant = {trace_grant_live, NULL, 0};
+    u8 w = 0x42, r[2], no_bytes;
+    memset(bus, 0, sizeof(*bus));
+    memset(registers, 0, sizeof(registers));
+    bus->r = (u8 *)registers;
+    bus->owner = 0xA8;
+    CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F trace initializes controller");
+    bus->live = 1;
+    interrupted_bus = bus;
+    trace_on = 1;
+    trace_reset(0, 1, 0);
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, NULL, 0, &grant, &out);
+    CHECK(!out.native && out.issue == I2C_ISSUE_ISSUED && !out.used &&
+          trace_count == 1 && trace_cmd[0] == (w | CMD_STOP) && trace_speed[0] == 2,
+          "F write only at standard timing");
+    trace_reset(1, 1, 0);
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, NULL, 0, r, 1, &grant, &out);
+    CHECK(!out.native && out.used == 1 && r[0] == 0xA5 && trace_count == 1 &&
+          trace_cmd[0] == (CMD_READ | CMD_STOP) && trace_speed[0] == 4,
+          "F read only changes timing at the same address and issues a read command");
+    trace_reset(1, 1, 0);
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, r, 2, &grant, &out);
+    CHECK(out.native == -1 && !out.typed && !out.used &&
+          out.issue == I2C_ISSUE_ISSUED && trace_count == 3 && trace_speed[2] == 2 &&
+          trace_cmd[0] == w && trace_cmd[1] == (CMD_READ | CMD_RESTART) &&
+          trace_cmd[2] == (CMD_READ | CMD_STOP) &&
+          I2cMapResult(out.native, out.issue, out.revoked, out.typed, &no_bytes) == PLAT_I2C_ERR &&
+          !no_bytes, "F combined repeated start and terminal short read reports ERR");
+    trace_reset(0, 1, 0);
+    CHECK(!i2c_xfer(bus, 0x15, &w, 1, NULL, 0) && trace_count == 1 && trace_speed[0] == 4,
+          "F intervening native transfer uses fast timing at the same address");
+    trace_reset(0, 1, 0);
+    trace_abort = (2UL << 23) | 8;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native == -1 && out.typed && out.typed->Result == PLAT_I2C_NACK && !out.used,
+          "F affirmative data NACK wins over STOP");
+    trace_reset(0, 1, 0);
+    CHECK(!i2c_xfer(bus, 0x15, &w, 1, NULL, 0) && trace_speed[0] == 4,
+          "F native fast timing after failed suffix transfer");
+    trace_reset(0, 0, 0);
+    trace_stall = 1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native == -1 && out.typed && out.typed->Result == PLAT_I2C_TIMEOUT && trace_count == 1,
+          "F missing STOP times out with a stalled clock and without replay");
+    trace_stall = 0;
+    trace_reset(0, 1, 1);
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.revoked == I2C_REVOKE_BEFORE_COMMAND && out.issue == I2C_ISSUE_NONE &&
+          !trace_count && !retired_accesses, "F loss during setup stops before command");
+    CHECK(I2cMapResult(out.native, out.issue, out.revoked, out.typed, &no_bytes) ==
+          PLAT_I2C_NOT_READY && no_bytes, "F setup-loss trace maps to proven zero commands");
+    bar_retired = 0;
+    trace_on = 0;
+    CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F loss trace restarts controller");
+    trace_on = 1;
+    trace_reset(0, 1, 2);
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, NULL, 0, r, 2, &grant, &out);
+    CHECK(out.revoked == I2C_REVOKE_AFTER_ISSUE && out.issue == I2C_ISSUE_ISSUED &&
+          trace_count == 1 && !out.used && !retired_accesses,
+          "F loss at first read command gives issued evidence and no late access");
+    CHECK(I2cMapResult(out.native, out.issue, out.revoked, out.typed, &no_bytes) ==
+          PLAT_I2C_NOT_READY && !no_bytes && !out.used,
+          "F command-loss trace maps to discarded read and no replay guarantee");
+    trace_on = bar_retired = 0;
+    CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F initializes review trace");
+    trace_on = 1;
+
+    trace_reset(0, 1, 0);
+    clock_case = 1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, r, 2, &grant, &out);
+    CHECK(out.native == -1 && out.typed && out.typed->Result == PLAT_I2C_TIMEOUT &&
+          trace_count == 1, "F wrapped deadline stops commands still pending");
+    trace_reset(0, 1, 0);
+    clock_case = 2;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native == -1 && out.typed && out.typed->Result == PLAT_I2C_TIMEOUT &&
+          trace_count == 1, "F wrapped deadline rejects a late STOP");
+
+    trace_on = 0;
+    CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F restarts before delayed disable trace");
+    trace_on = 1;
+    trace_reset(0, 1, 0);
+    active_reads = 2;
+    disable_reads = 3;
+    compete = 1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, NULL, 0, &grant, &out);
+    CHECK(!out.native && !compete && timing_writes == 1 && trace_count == 1,
+          "F timing waits for activity and delayed disable under reservation");
+    trace_reset(0, 1, 0);
+    active_reads = -1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native && !trace_writes, "F persistent activity refuses setup without writes");
+
+    trace_on = 0;
+    CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F restarts before failed disable trace");
+    trace_on = 1;
+    trace_reset(0, 1, 0);
+    disable_reads = -1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native && disable_writes == 1 && trace_writes == 1,
+          "F failed disable refuses setup without further writes");
+    trace_reset(0, 1, 0);
+    CHECK(i2c_xfer(bus, 0x16, &w, 1, NULL, 0) && !trace_writes,
+          "F uncertain controller refuses peer writes until restart");
+    trace_on = 0;
+    memset(bus, 0, sizeof(*bus));
+}
+
+static void check_deciding_transfer_trace(void)
+{
+    struct i2cbus *bus = &owned[0];
+    struct i2c_dw_outcome out;
+    struct i2c_dw_grant grant = {trace_grant_live, NULL, 0};
+    u8 r[1000];
+    const u16 lengths[] = {300, 1000};
+    const unsigned limits[] = {36, 31};
+    u8 w = 0x42, writes[2] = {0x42, 0x43};
+    int i, elapsed;
+
+    memset(bus, 0, sizeof(*bus));
+    memset(registers, 0, sizeof(registers));
+    bus->r = (u8 *)registers;
+    CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F initializes deciding transfer trace");
+    bus->live = 1;
+    trace_on = 1;
+    bus->rxdepth = 2;
+
+    trace_reset(0, 1, 0);
+    grant_revoked = 1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.revoked == I2C_REVOKE_BEFORE_COMMAND && !trace_accesses &&
+          out.native == I2C_IF_NOT_READY, "F revoked grant refused at reservation");
+
+    trace_reset(0, 1, 0);
+    late_rx = 1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, NULL, 0, r, 1, &grant, &out);
+    CHECK(!out.native && out.used == 1 && r[0] == 0xA5 && !trace_rx,
+          "F receives final byte arriving after drain");
+
+    trace_reset(0, 1, 0);
+    late_abort = 1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native == -1 && !out.typed && !out.used && abort_clears,
+          "F detects abort arriving between STOP and idle");
+
+    trace_reset(0, 1, 0);
+    trace_abort = 0x1001;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native == -1 && !out.typed && !out.used && !registers[IC_ENABLE / 4] &&
+          bus->timing == 0 && bus->tar == -1 && !bus->unavailable,
+          "F mixed NACK is ERR and same-timing failure disables and invalidates");
+
+    trace_reset(0, 1, 0);
+    stopped_active = 2;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(!out.native && !stopped_active, "F STOP completion waits for idle");
+
+    for (i = 0; i < 2; i++) {
+        trace_reset(0, 1, 0);
+        activity_bits = 0x20;
+        active_reads = i ? 0 : 2;
+        tx_pending = i ? 2 : 0;
+        i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+        CHECK(!out.native && setup_status_reads == 3 && !timing_writes,
+              "F same-timing setup waits for %s", i ? "TXFLR" : "MST_ACTIVITY");
+    }
+
+    trace_reset(0, 1, 0);
+    stream_rx = bus->rxdepth;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, NULL, 0, r, 5, &grant, &out);
+    CHECK(!out.native && out.used == 5 && trace_count == 5 && !trace_rx,
+          "F long read drains in RX-depth batches");
+
+    trace_reset(0, 1, 0);
+    early_stop = stream_rx = 1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, r, 1, &grant, &out);
+    CHECK(out.native == -1 && !out.typed && !out.used && trace_count == 1,
+          "F early STOP refuses the next command");
+    trace_reset(0, 1, 0);
+    early_stop = 2;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, writes, 2, NULL, 0, &grant, &out);
+    CHECK(out.native == -1 && !out.typed && trace_count == 1,
+          "F early STOP after a batch refuses terminal success");
+
+    for (i = 0; i < 2; i++) {
+        trace_reset(0, 0, 0);
+        hold_master = 1;
+        omit_hold_interrupt = i;
+        clock_case = i ? 0 : 1;
+        trace_stall = i;
+        i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, r, 1, &grant, &out);
+        CHECK(out.native == -1 && out.typed && out.typed->Result == PLAT_I2C_TIMEOUT &&
+              trace_count == 1 && !registers[IC_ENABLE / 4] && !bus->unavailable &&
+              abort_writes == 1 && abort_reads == 2 && abort_clears == 1,
+              "F held transfer recovers after %s", i ? "loop timeout" : "deadline refusal");
+        trace_stall = 0;
+        trace_reset(0, 1, 0);
+        CHECK(!i2c_xfer(bus, 0x16, &w, 1, NULL, 0) && timing_writes == 1,
+              "F peer uses fast timing after held transfer");
+        if (bus->unavailable) {
+            trace_on = 0;
+            CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F restarts failed recovery fixture");
+            trace_on = 1;
+        }
+    }
+
+    /* A native timeout at unchanged timing leaves an earlier command held. */
+    trace_reset(0, 0, 0);
+    hold_master = 1;
+    trace_stall = 1;
+    clock_case = 1;
+    deadline_elapsed = 21;
+    CHECK(i2c_xfer(bus, 0x16, writes, 2, NULL, 0) && trace_count == 1 &&
+          holding && !abort_writes, "F native timeout leaves a prior hold");
+    trace_stall = clock_case = trace_count = 0;
+    /* Revoke only the request after reservation, before it can queue a command. */
+    on_transfer_enable = revoke_trace_grant;
+    i2c_dw_target_xfer(bus, 0x16, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.revoked == I2C_REVOKE_BEFORE_COMMAND && !trace_count &&
+          abort_writes == 1 && abort_reads == 2 && abort_clears == 1 && !holding,
+          "F stale hold interrupt aborts without pending commands");
+
+    trace_reset(0, 1, 0);
+    stream_rx = bus->rxdepth;
+    rx_delay = 100001;
+    clock_case = 3;
+    deadline_elapsed = 35;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, NULL, 0, r, 300, &grant, &out);
+    CHECK(!out.native && out.used == 300 && rx_polls > rx_delay,
+          "F long target completes after more than 100000 loop iterations");
+
+    trace_reset(0, 1, 0);
+    rx_delay = 200000;
+    clock_case = 3;
+    deadline_elapsed = 36;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_STANDARD, NULL, 0, r, 300, &grant, &out);
+    CHECK(out.typed && out.typed->Result == PLAT_I2C_TIMEOUT && !out.used &&
+          rx_polls == rx_delay && !clock_expired,
+          "F stalled target times out at 200000 loop iterations (got %d)", rx_polls);
+
+    for (i = 0; i < 2; i++) {
+        for (elapsed = 0; elapsed < 2; elapsed++) {
+            trace_reset(0, 1, 0);
+            stream_rx = bus->rxdepth;
+            clock_case = 4;
+            deadline_elapsed = limits[i] - 1 + elapsed;
+            i2c_dw_target_xfer(bus, 0x15, i % 2 ? PLAT_I2C_SPEED_FAST : PLAT_I2C_SPEED_STANDARD,
+                               NULL, 0, r, lengths[i], &grant, &out);
+            CHECK(trace_count == lengths[i] &&
+                  (elapsed ? (out.typed && out.typed->Result == PLAT_I2C_TIMEOUT && !out.used)
+                          : (!out.native && out.used == lengths[i])),
+                  "F target STOP budget length %u speed %u at %u ms",
+                  lengths[i], i % 2, deadline_elapsed);
+            trace_reset(0, 1, 0);
+            stream_rx = bus->rxdepth;
+            clock_case = 1;
+            deadline_elapsed = limits[i] - 1 + elapsed;
+            i2c_dw_target_xfer(bus, 0x15, i ? PLAT_I2C_SPEED_FAST : PLAT_I2C_SPEED_STANDARD,
+                               NULL, 0, r, lengths[i], &grant, &out);
+            CHECK(elapsed ? (out.typed && out.typed->Result == PLAT_I2C_TIMEOUT &&
+                             !out.used && trace_count == 1)
+                          : (!out.native && out.used == lengths[i] && trace_count == lengths[i]),
+                  "F target command budget length %u speed %u at %u ms",
+                  lengths[i], i, deadline_elapsed);
+        }
+    }
+
+    for (elapsed = 19; elapsed <= 20; elapsed++) {
+        trace_reset(0, 1, 0);
+        clock_case = 1;
+        deadline_elapsed = elapsed;
+        stream_rx = 1;
+        i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, r, 1, &grant, &out);
+        CHECK(elapsed == 19 ? (!out.native && out.used == 1 && trace_count == 2)
+                            : (out.typed && out.typed->Result == PLAT_I2C_TIMEOUT && trace_count == 1),
+              "F command deadline at %u ms", elapsed);
+    }
+
+    trace_reset(0, 0, 0);
+    clock_case = 4;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, NULL, 0, r, 1, &grant, &out);
+    CHECK(out.typed && out.typed->Result == PLAT_I2C_TIMEOUT && !deadline_rx_reads,
+          "F expired loop does not start another RX drain");
+
+    {
+        static u8 big[39798];
+        const u16 over[] = {9948, 39798};
+        const u8 over_speeds[] = {PLAT_I2C_SPEED_STANDARD, PLAT_I2C_SPEED_FAST};
+        unsigned k;
+        for (k = 0; k < ARRAY_SIZE(over); k++) {
+            trace_reset(0, 1, 0);
+            i2c_dw_target_xfer(bus, 0x15, over_speeds[k], &w, 1, big, over[k], &grant, &out);
+            CHECK(out.native == -1 && !out.used && !trace_accesses && !bus->transferring,
+                  "F engine refuses %u bytes above the 1000 ms budget before MMIO", over[k] + 1);
+        }
+    }
+    trace_reset(0, 1, 0);
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(!out.native, "F primes same-timing recovery disable trace");
+    trace_reset(0, 1, 0);
+    trace_abort = 0x1000;
+    disable_reads = -1;
+    i2c_dw_target_xfer(bus, 0x15, PLAT_I2C_SPEED_FAST, &w, 1, NULL, 0, &grant, &out);
+    CHECK(out.native == -1 && bus->unavailable && trace_count == 1 && disable_writes == 1,
+          "F failed recovery disable makes controller unavailable");
+    CHECK(!i2c_dw_claim(bus) && !bus->transferring,
+          "F unavailable controller refuses a reservation claim");
+    trace_on = 0;
+    memset(bus, 0, sizeof(*bus));
+}
+
+static const struct i2c_client poll_client = { NULL, NULL, NULL, NULL, NULL };
+static PLAT_I2C_TARGET poll_peer, poll_target;
+
+static void poll_while_controller_held(void)
+{
+    u8 byte = 0, no_bytes = 9;
+    u16 used = 9;
+    int before = trace_accesses;
+
+    CHECK(owned[0].transferring, "H competing transfer holds the controller at IRQ restore");
+    CHECK(i2cif_target_poll(&poll_client, poll_target, PLAT_I2C_POLL_START,
+                           &byte, 1, &used, &no_bytes) == PLAT_I2C_NOT_READY &&
+          !used && no_bytes == 1 && trace_accesses == before,
+          "H START against a held controller refuses without register access");
+    CHECK(owned[0].transferring, "H refused START leaves the competitor's claim intact");
+}
+
+static void arm_poll_at_peer_claim(void)
+{
+    /* Target admission restores IRQs before the DesignWare claim. */
+    on_transfer_enable = poll_while_controller_held;
+}
+
+static void compete_with_poll(const char *boundary)
+{
+    u8 byte = 0x62, no_bytes = 0;
+    u16 used = 0;
+    int before = trace_accesses;
+    CHECK(i2cif_target_xfer(&poll_client, poll_peer, &byte, 1, NULL, 0, &used, &no_bytes) ==
+          PLAT_I2C_NOT_READY && !used && no_bytes && trace_accesses == before,
+          "H second target cannot reach DesignWare at Poll %s", boundary);
+    before = trace_accesses;
+    CHECK(i2c_xfer(&owned[0], 0x16, &byte, 1, NULL, 0) == I2C_XFER_BUSY &&
+          trace_accesses == before, "H native competitor cannot reach DesignWare at Poll %s", boundary);
+}
+
+static void compete_at_poll_admission(void)
+{
+    compete_with_poll("admission");
+}
+
+static struct target_slot *polled_target;
+static int poll_completion_seen;
+
+static void compete_at_poll_completion(void)
+{
+    poll_completion_seen = 1;
+    CHECK(polled_target && polled_target->polling && polled_target->inflight == 1,
+          "H controller completion runs while Poll still holds target admission");
+    compete_with_poll("controller completion");
+}
+
+static int ceiling_admitted;
+static struct target_slot *ceiling_target;
+
+static void observe_ceiling_admission(void)
+{
+    ceiling_admitted = ceiling_target->inflight != 0;
+}
+
+static void check_transfer_ceiling(PLAT_I2C_TARGET token)
+{
+    static u8 r[39799];
+    const u16 lengths[] = {9948, 39798};
+    const u8 speeds[] = {PLAT_I2C_SPEED_STANDARD, PLAT_I2C_SPEED_FAST};
+    struct target_slot *t = live_target(client_index(&poll_client), NULL, token);
+    u8 saved_speed = t->info.Speed, no_bytes, w = 0x42;
+    u16 used;
+    unsigned i;
+    int result;
+    ceiling_target = t;
+    for (i = 0; i < ARRAY_SIZE(lengths); i++) {
+        t->info.Speed = speeds[i];
+        trace_reset(0, 1, 0);
+        stream_rx = owned[0].rxdepth;
+        ceiling_admitted = 0;
+        on_transfer_enable = observe_ceiling_admission;
+        result = i2cif_target_xfer(&poll_client, token, &w, 1, r, lengths[i], &used, &no_bytes);
+        CHECK(result == PLAT_I2C_ERR && !used && !no_bytes &&
+              !ceiling_admitted && !trace_accesses,
+              "F target ceiling rejects %u bytes before admission and MMIO", lengths[i] + 1);
+        on_transfer_enable = NULL;
+
+        trace_reset(0, 1, 0);
+        stream_rx = owned[0].rxdepth;
+        clock_case = 4;
+        deadline_elapsed = 999;
+        result = i2cif_target_xfer(&poll_client, token, &w, 1, r, lengths[i] - 1, &used, &no_bytes);
+        CHECK(!result && used == lengths[i] - 1 && trace_count == lengths[i],
+              "F target ceiling accepts %u bytes", lengths[i]);
+    }
+    t->info.Speed = saved_speed;
+}
+
+static void check_poll_controller(i2c_handle handle)
+{
+    const struct i2c_bus_if *api = i2cif_get();
+    struct i2c_inventory_entry entry;
+    PLAT_I2C_TARGET_INFO info;
+    PLAT_I2C_TARGET target = 0;
+    u32 cookie = 0, evidence;
+    u16 total, used;
+    u8 complete, fallback, byte, no_bytes;
+    struct i2c_dw_grant grant = {trace_grant_live, NULL, 1};
+    struct i2c_dw_outcome out;
+    int opened = !api->addref(I2C_IF_IMAGE, &poll_client) &&
+                 !api->register_client(&poll_client) &&
+                 !i2cif_target_inventory(&poll_client, &cookie, 0, &entry, &evidence,
+                                         &total, &complete, &fallback) &&
+                 !i2cif_target_open(&poll_client, handle, &entry, evidence, 0x15, 0,
+                                    &target, &info) &&
+                 !i2cif_target_inventory(&poll_client, &cookie, 1, &entry, &evidence,
+                                         &total, &complete, &fallback) &&
+                 !i2cif_target_open(&poll_client, handle, &entry, evidence, 0x2C, 0,
+                                    &poll_peer, &info);
+    CHECK(opened, "H opens two targets on the same real controller");
+    if (opened) {
+        trace_on = 1;
+        trace_reset(1, 1, 0);
+        polled_target = live_target(client_index(&poll_client), NULL, target);
+        on_transfer_enable = compete_at_poll_admission;
+        poll_completion_seen = 0;
+        on_poll_complete = compete_at_poll_completion;
+        CHECK(i2cif_target_poll(&poll_client, target, PLAT_I2C_POLL_START,
+                               &byte, 1, &used, &no_bytes) == PLAT_I2C_OK &&
+              !on_transfer_enable && byte == 0xA5 && used == 1 && !no_bytes &&
+              trace_count == 1, "H only Poll issues a command across both IRQ restore boundaries");
+        CHECK(poll_completion_seen, "H Poll runs the controller completion injection");
+        on_transfer_enable = NULL;
+        on_poll_complete = NULL;
+        trace_reset(0, 1, 0);
+        CHECK(!i2c_xfer(&owned[0], 0x16, &byte, 1, NULL, 0) && trace_count == 1,
+              "H controller is reusable after Poll publishes its outcome");
+        poll_target = target;
+        trace_reset(0, 1, 0);
+        on_transfer_enable = poll_while_controller_held;
+        CHECK(i2c_xfer(&owned[0], 0x16, &byte, 1, NULL, 0) == 0 &&
+              !on_transfer_enable && !owned[0].transferring && trace_count == 1,
+              "H native transfer completes and releases its claim after refusing Poll");
+
+        trace_reset(0, 1, 0);
+        on_transfer_enable = arm_poll_at_peer_claim;
+        CHECK(i2cif_target_xfer(&poll_client, poll_peer, &byte, 1, NULL, 0,
+                               &used, &no_bytes) == PLAT_I2C_OK &&
+              !on_transfer_enable && !owned[0].transferring && trace_count == 1,
+              "H peer transfer completes and releases its claim after refusing Poll");
+        on_transfer_enable = NULL;
+
+        trace_reset(0, 1, 0);
+        i2c_dw_target_xfer(&owned[0], 0x15, PLAT_I2C_SPEED_STANDARD,
+                           &byte, 1, NULL, 0, &grant, &out);
+        CHECK(out.native == I2C_XFER_BUSY && !trace_accesses && !owned[0].transferring,
+              "H reserved DesignWare transfer without a claim refuses before register access");
+        CHECK(i2c_xfer(&owned[0], 0x16, &byte, 1, NULL, 0) == 0 && trace_count == 1,
+              "H controller is reusable after refusing a reserved transfer without a claim");
+        check_transfer_ceiling(target);
+        trace_on = 0;
+    }
+    i2cif_target_close(&poll_client, poll_peer);
+    i2cif_target_close(&poll_client, target);
+    api->release(I2C_IF_IMAGE, &poll_client);
+}
+
+static void check_scoped_transfer_trace(void)
+{
+    const struct i2c_bus_if *api = i2cif_get();
+    struct i2cbus *bus = &owned[0];
+    struct i2c_inventory_entry entry;
+    PLAT_I2C_TARGET target;
+    PLAT_I2C_TARGET_INFO info;
+    u32 cookie, evidence;
+    i2c_handle handle;
+    u8 w = 0x42, r[2], no_bytes, complete, fallback;
+    u16 used, total;
+    int loss, result;
+
+    i2c_bus_mode(0xA8);
+    memset(registers, 0, sizeof(registers));
+    registers[IC_COMP_TYPE / 4] = DW_TYPE;
+    registers[IC_COMP_VERSION / 4] = comp_version;
+    bus->r = (u8 *)registers;
+    bus->owner = 0xA8;
+    CHECK(!bus_init(bus, 0xF0000000UL, 3, 0), "F initializes shared controller");
+    bus->live = 1;
+    i2c_store_fallback(bus, 3, 1);
+    i2cif_owner_started(0xA8);
+    handle = api->open_bus(NULL, 0xA8);
+    check_poll_controller(handle);
+    for (loss = 3; loss <= 4; loss++) {
+        cookie = 0;
+        if (api->addref(I2C_IF_IMAGE, &scoped_client) ||
+            api->register_client(&scoped_client) ||
+            i2cif_target_inventory(&scoped_client, &cookie, 0, &entry, &evidence,
+                                   &total, &complete, &fallback) ||
+            i2cif_target_open(&scoped_client, handle, &entry, evidence, 0x15, 0,
+                              &target, &info)) {
+            CHECK(0, "F opens a scoped target on the shared controller");
+            break;
+        }
+        trace_reset(0, 1, loss);
+        hold_master = loss == 4;
+        trace_on = 1;
+        result = i2cif_target_xfer(&scoped_client, target, &w, 1, r, 2, &used, &no_bytes);
+        CHECK(scoped_revoked && bus->live && !bus->revoked &&
+              result == PLAT_I2C_NOT_READY && !used && no_bytes == (loss == 3) &&
+              trace_count == (loss == 4),
+              "F unregister during %s leaves %d commands and reports NoBytes=%d",
+              loss == 3 ? "setup" : "combined transfer", trace_count, no_bytes);
+        if (loss == 4)
+            CHECK(!registers[IC_ENABLE / 4] && !bus->unavailable && abort_writes == 1 &&
+                  abort_reads == 2 && abort_clears == 1, "F revoked held transfer releases controller");
+        trace_reset(0, 1, 0);
+        CHECK(!api->xfer(handle, 0x16, &w, 1, NULL, 0) && trace_count == 1,
+              "F peer can still use the controller after unregister");
+        trace_on = 0;
+        i2cif_target_close(&scoped_client, target);
+        api->release(I2C_IF_IMAGE, &scoped_client);
+    }
+    CHECK(i2cif_force_exit(), "F controller fixture exits");
+    memset(bus, 0, sizeof(*bus));
+}
+
+static u32 transfer_ms(void)
+{
+    /* The one-byte Poll reads RXFLR for its byte and again after STOP/idle.
+       This final deadline check follows the empty RXFLR read and its IRQ
+       restore. The next restore is controller_xfer's completion restore. */
+    if (on_poll_complete && rx_polls == 2 && !trace_rx && transfer_flags) {
+        on_transfer_enable = on_poll_complete;
+        on_poll_complete = NULL;
+    }
+    if (interrupt_transfer) {
+        u32 f = irq_save();
+        interrupt_transfer = 0;
+        CHECK(interrupted_bus->transferring && registers[IC_ENABLE / 4] == 1,
+              "stop interrupts an active DesignWare transfer");
+        i2c_bus_revoke(interrupted_bus->owner);
+        bar_retired = 1;
+        irq_restore(f);
+    }
+    if (clock_case) return 0xFFFFFFFAUL + (clock_expired ? deadline_elapsed : 0);
+    return trace_stall ? 0 : plat_ms();
+}
+
+static void expect(const char *path, u32 want)
+{
+    u32 owner = 0;
+    i2c_bus_mode(I2C_OWN_NONE);
+    i2c_resolve(path, &owner);
+    CHECK(owner == want, "%s resolved to %lx, expected %lx", path, (unsigned long)owner, (unsigned long)want);
+    CHECK(!maps && !writes, "resolving does not map hardware or write PCI configuration");
+}
+
+static void fill(int i, int bus, int dev, int fn, plat_u32 bar)
+{
+    config[i].bus = (u8)bus;
+    config[i].dev = (u8)dev;
+    config[i].fn = (u8)fn;
+    config[i].cls = 0x0C;
+    config[i].sub = 0x80;
+    config[i].vendor = 0x8086;
+    config[i].bar[0] = bar;
+}
+
+/* Hand-built AML for a root bridge and its PCI I2C controller. */
+#define PCI0_PATH "\x5C\x2E_SB_PCI0"
+#define PCI0_DEVICE "\x5B\x82\x19" PCI0_PATH "\x08_HID\x0DPNP0A03\x00"
+#define SA8_DEVICE "\x5B\x82\x0F" "SA8_\x08_ADR\x0C\x00\x00\x15\x00"
+#define CONTROLLER_SCOPE "\x10\x1C_SB_\x10\x16PCI0" SA8_DEVICE
+#define PCI0_SCOPE "\x10\x0B" PCI0_PATH
+#define SA8_SCOPE "\x10\x10\x5C\x2F\x03_SB_PCI0SA8_"
+
+static void check_namespace_scans(void)
+{
+    static const u8 field_table[] = PCI0_DEVICE
+        "\x10\x29" PCI0_PATH
+        "\x5B\x80PCST\x01\x0B\x00\xAE\x0A\x08"  /* OperationRegion (PCST, SystemIO, 0xAE00, 8) */
+        "\x5B\x81\x10PCST\x43PCIU\x20PCID\x20"   /* Field length 0x10 looks like Scope */
+        CONTROLLER_SCOPE;
+    static const u8 methods[] = PCI0_DEVICE CONTROLLER_SCOPE
+        "\x14\x12MTH0\x00"                       /* Method (MTH0, 0) */
+        "\xA4\x11\x0A\x0A\x07\x10\x06\x5CPCI0";  /* Return (Buffer (7) { fake Scope bytes }) */
+    /* Scope (\_SB.PCI0) has a two-byte PkgLength of 0x143. */
+    static const u8 long_scope[] = PCI0_DEVICE "\x10\x43\x14" PCI0_PATH SA8_DEVICE;
+    static const u8 first_table[] = PCI0_DEVICE CONTROLLER_SCOPE PCI0_SCOPE PCI0_SCOPE;
+    static const u8 more_root_scopes[] = PCI0_SCOPE PCI0_SCOPE PCI0_SCOPE PCI0_SCOPE;
+    static const u8 more_controller_scopes[] = SA8_SCOPE SA8_SCOPE SA8_SCOPE SA8_SCOPE;
+    static const u8 other_root[] = "\x5B\x82\x06\x5CPCI0";
+    static u8 padded_aml[0x480];
+    static const char controller[] = "\\_SB.PCI0.SA8_";
+    const u8 *saved_table[2];
+    u32 saved_len[2];
+    int saved_naml = acpi_naml;
+
+    memcpy(saved_table, acpi_aml_tab, sizeof(saved_table));
+    memcpy(saved_len, acpi_aml_len, sizeof(saved_len));
+
+    /* The bogus Scope length decoded from PCST is 0x430. Pad the AML
+       with Noops to keep that length in bounds, as in a larger DSDT. */
+    memset(padded_aml, 0xA3, sizeof(padded_aml));
+    memcpy(padded_aml, field_table, sizeof(field_table) - 1);
+    acpi_aml_tab[0] = padded_aml;
+    acpi_aml_len[0] = sizeof(padded_aml);
+    acpi_naml = 1;
+    expect(controller, 0xA8);                   /* Field PkgLength, class 0C80h */
+    config[0].cls = 0x11;
+    config[0].device = 0x31AC;
+    expect(controller, 0xA8);                   /* The same _ADR, class 1180h */
+    config[0].cls = 0x0C;
+    config[0].device = 0;
+
+    acpi_aml_tab[0] = methods;
+    acpi_aml_len[0] = sizeof(methods) - 1;
+    expect(controller, 0xA8);
+
+    /* Keep the fake Method's length in bounds, too. */
+    memset(padded_aml, 0xA3, sizeof(padded_aml));
+    memcpy(padded_aml, long_scope, sizeof(long_scope) - 1);
+    acpi_aml_tab[0] = padded_aml;
+    acpi_aml_len[0] = sizeof(padded_aml);
+    expect(controller, 0xA8);                   /* 0x14 is part of the Scope header */
+
+    acpi_aml_tab[0] = first_table;
+    acpi_aml_len[0] = sizeof(first_table) - 1;
+    acpi_aml_tab[1] = more_root_scopes;
+    acpi_aml_len[1] = sizeof(more_root_scopes) - 1;
+    acpi_naml = 2;
+    expect(controller, 0xA8);                   /* Six root bridge Scope extensions */
+
+    acpi_aml_tab[1] = more_controller_scopes;
+    acpi_aml_len[1] = sizeof(more_controller_scopes) - 1;
+    expect(controller, 0xA8);                   /* Four controller Scope extensions */
+
+    acpi_aml_tab[1] = other_root;
+    acpi_aml_len[1] = sizeof(other_root) - 1;
+    expect(controller, I2C_OWN_UNKNOWN);       /* A different Device with final NameSeg PCI0 */
+
+    memcpy(acpi_aml_tab, saved_table, sizeof(saved_table));
+    memcpy(acpi_aml_len, saved_len, sizeof(saved_len));
+    acpi_naml = saved_naml;
+}
+
+#define ABS_CONTROLLER_SCOPE "\x10\x1D\\_SB_\x10\x16PCI0" SA8_DEVICE
+
+static void check_review_cases(void)
+{
+    static const u8 hidden_bbn[] = PCI0_DEVICE "\x08VAL0\x0B\x5B\x81"
+        "\x10\x11" PCI0_PATH "\x08_BBN\x01" ABS_CONTROLLER_SCOPE;
+    static const u8 hidden_bbn_method[] = PCI0_DEVICE "\x08VAL0\x0B\x5B\x86"
+        "\x10\x14" PCI0_PATH "\x14\x08_BBN\x00\xA4\x01" ABS_CONTROLLER_SCOPE;
+    static const u8 name_buffer[] = PCI0_DEVICE "\x10\x2D\\_SB_"
+        "\x08" "BUF0\x11\x0A\x0A\x07\x10\x06\\PCI0" "\x10\x16PCI0" SA8_DEVICE;
+    static const u8 return_wordbuf[] = PCI0_DEVICE ABS_CONTROLLER_SCOPE
+        "\x14\x13MTH0\x00\xA4\x11\x0B\x0B\x07\x00\x10\x06\\PCI0";
+    static const u8 fake_dev_in_buf[] = PCI0_DEVICE ABS_CONTROLLER_SCOPE
+        "\x08" "BUF1\x11\x1C\x0A\x19\x5B\x82\x14\\\x2F\x03_SB_PCI0SA8_\x08_ADR\x0A\x01";
+    static const u8 dup_hidden[] = "\x08VAL0\x0B\x5B\x81"
+        "\x10\x1C" PCI0_PATH SA8_DEVICE;
+    static const u8 base[] = PCI0_DEVICE ABS_CONTROLLER_SCOPE;
+    static const u8 big_prefix[] = PCI0_DEVICE "\x10\x4D\x43\\_SB_\x10\x45\x43PCI0"
+        "\x08XXXX\x0A\x10\x5B\x82\x45\x41" "ABCD\x08_ADR\x0C\x00\x00\x16\x00";
+    static u8 byteconst_bigdev3[sizeof(big_prefix) - 1 + 0x405 + sizeof(SA8_DEVICE) - 1 + 0x500];
+    static const struct {
+        const char *name;
+        const u8 *aml;
+        u32 len;
+        u32 owner;
+    } cases[] = {
+        {"hidden_bbn", hidden_bbn, sizeof(hidden_bbn) - 1, I2C_OWN_UNKNOWN},
+        {"hidden_bbn_method", hidden_bbn_method, sizeof(hidden_bbn_method) - 1, I2C_OWN_UNKNOWN},
+        {"byteconst_bigdev3", byteconst_bigdev3, sizeof(byteconst_bigdev3), 0xA8},
+        {"name_buffer", name_buffer, sizeof(name_buffer) - 1, 0xA8},
+        {"return_wordbuf", return_wordbuf, sizeof(return_wordbuf) - 1, 0xA8},
+        {"fake_dev_in_buf", fake_dev_in_buf, sizeof(fake_dev_in_buf) - 1, 0xA8},
+        {"dup_hidden", base, sizeof(base) - 1, I2C_OWN_UNKNOWN},
+    };
+    const u8 *saved_table[2];
+    u32 saved_len[2];
+    int i, saved_naml = acpi_naml;
+
+    memcpy(saved_table, acpi_aml_tab, sizeof(saved_table));
+    memcpy(saved_len, acpi_aml_len, sizeof(saved_len));
+    memset(byteconst_bigdev3, 0xA3, sizeof(byteconst_bigdev3));
+    memcpy(byteconst_bigdev3, big_prefix, sizeof(big_prefix) - 1);
+    memcpy(byteconst_bigdev3 + sizeof(big_prefix) - 1 + 0x405, SA8_DEVICE, sizeof(SA8_DEVICE) - 1);
+    for (i = 0; i < (int)ARRAY_SIZE(cases); i++) {
+        u32 owner;
+        acpi_aml_tab[0] = cases[i].aml;
+        acpi_aml_len[0] = cases[i].len;
+        acpi_naml = 1;
+        if (cases[i].aml == base) {
+            acpi_aml_tab[1] = dup_hidden;
+            acpi_aml_len[1] = sizeof(dup_hidden) - 1;
+            acpi_naml = 2;
+        }
+        i2c_bus_mode(I2C_OWN_NONE);
+        i2c_resolve("\\_SB.PCI0.SA8_", &owner);
+        CHECK(owner == cases[i].owner && !maps && !writes,
+              "%s resolved to %lx, expected %lx without hardware changes",
+              cases[i].name, (unsigned long)owner, (unsigned long)cases[i].owner);
+    }
+    memcpy(acpi_aml_tab, saved_table, sizeof(saved_table));
+    memcpy(acpi_aml_len, saved_len, sizeof(saved_len));
+    acpi_naml = saved_naml;
+}
+
+/* Load-time code (If, Else, While) and terms the walker cannot parse are
+   searched, not trusted; Device (NullName) is not a namespace object. */
+static void check_opaque_cases(void)
+{
+    static const u8 if_adr[] = "\x5B\x82\x19\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x08\x5F\x48\x49\x44\x0D\x50\x4E\x50\x30\x41\x30\x33\x00\x10\x2D\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x5B\x82\x20\x49\x32\x43\x31\x08\x5F\x48\x49\x44\x0D\x49\x4E\x54\x33\x34\x34\x32\x00\xA0\x0C\x01\x08\x5F\x41\x44\x52\x0C\x01\x00\x15\x00";
+    static const u8 if_scope[] = "\x5B\x82\x19\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x08\x5F\x48\x49\x44\x0D\x50\x4E\x50\x30\x41\x30\x33\x00\x10\x1C\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x5B\x82\x0F\x53\x41\x38\x5F\x08\x5F\x41\x44\x52\x0C\x00\x00\x15\x00\xA0\x1D\x01\x10\x1A\x5C\x2F\x03\x5F\x53\x42\x5F\x50\x43\x49\x30\x53\x41\x38\x5F\x08\x5F\x41\x44\x52\x0C\x01\x00\x15\x00";
+    static const u8 if_hid[] = "\x5B\x82\x19\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x08\x5F\x48\x49\x44\x0D\x50\x4E\x50\x30\x41\x30\x33\x00\x10\x1C\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x5B\x82\x0F\x53\x41\x38\x5F\x08\x5F\x41\x44\x52\x0C\x00\x00\x15\x00\xA0\x1E\x01\x5B\x82\x1A\x5C\x2F\x03\x5F\x53\x42\x5F\x50\x43\x49\x30\x54\x50\x44\x39\x08\x5F\x48\x49\x44\x0C\x41\xD0\x0C\x50";
+    static const u8 if_sleep[] = "\x5B\x82\x19\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x08\x5F\x48\x49\x44\x0D\x50\x4E\x50\x30\x41\x30\x33\x00\x10\x1C\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x5B\x82\x0F\x53\x41\x38\x5F\x08\x5F\x41\x44\x52\x0C\x00\x00\x15\x00\xA0\x10\x01\x08\x5F\x53\x33\x5F\x12\x06\x04\x0A\x03\x0A\x03\x00\x00";
+    static const u8 skip_other[] = "\x5B\x82\x19\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x08\x5F\x48\x49\x44\x0D\x50\x4E\x50\x30\x41\x30\x33\x00\x10\x1C\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x5B\x82\x0F\x53\x41\x38\x5F\x08\x5F\x41\x44\x52\x0C\x00\x00\x15\x00\x10\x2D\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x5B\x82\x20\x4F\x54\x48\x52\x08\x5F\x41\x44\x52\x0C\x00\x00\x16\x00\x5B\x80\x49\x43\x42\x31\x00\x72\x42\x41\x52\x30\x0A\x84\x00\x0A\x04";
+    static const u8 skip_reference[] = PCI0_DEVICE ABS_CONTROLLER_SCOPE
+        "\x10\x29" PCI0_PATH "\x5B\x82\x1C" "OTHR"
+        "\x5B\x80" "ICB1\x00\x72" "BAR0\x0A\x84\x00\x0A\x04"
+        "\x08" "SA8_\x01";
+    static const u8 skip_target[] = PCI0_DEVICE ABS_CONTROLLER_SCOPE
+        "\x10\x2C" PCI0_PATH "\x5B\x82\x1F" "OTHR"
+        "\x5B\x80" "ICB1\x00\x72" "BAR0\x0A\x84\x00\x0A\x04"
+        "\x06" "OTH0SA8_";
+    static const u8 null_device[] = "\x10\x0F\x5C\x2E\x5F\x53\x42\x5F\x50\x43\x49\x30\x5B\x82\x02\x00";
+    static const struct {
+        const char *name, *path;
+        const u8 *aml;
+        u32 len;
+        u32 owner;
+    } cases[] = {
+        {"If-wrapped _ADR", "\\_SB.PCI0.I2C1", if_adr, sizeof(if_adr) - 1, I2C_OWN_UNKNOWN},
+        {"If-wrapped controller Scope", "\\_SB.PCI0.SA8_", if_scope, sizeof(if_scope) - 1, I2C_OWN_UNKNOWN},
+        {"module-level If (SSx)", "\\_SB.PCI0.SA8_", if_sleep, sizeof(if_sleep) - 1, 0xA8},
+        {"unsupported term in another Device", "\\_SB.PCI0.SA8_", skip_other, sizeof(skip_other) - 1, 0xA8},
+        {"unrelated Name in skipped tail", "\\_SB.PCI0.SA8_", skip_reference, sizeof(skip_reference) - 1, 0xA8},
+        {"Alias target in skipped tail", "\\_SB.PCI0.SA8_", skip_target, sizeof(skip_target) - 1,
+         I2C_OWN_UNKNOWN},
+    };
+    struct acpi_hidi2c devs[2];
+    struct aml_walk walk;
+    struct aml_term term;
+    const u8 *saved_table[2];
+    u32 saved_len[2];
+    int i, n, saved_naml = acpi_naml;
+
+    memcpy(saved_table, acpi_aml_tab, sizeof(saved_table));
+    memcpy(saved_len, acpi_aml_len, sizeof(saved_len));
+    for (i = 0; i < (int)ARRAY_SIZE(cases); i++) {
+        u32 owner;
+        acpi_aml_tab[0] = cases[i].aml;
+        acpi_aml_len[0] = cases[i].len;
+        acpi_naml = 1;
+        i2c_bus_mode(I2C_OWN_NONE);
+        i2c_resolve(cases[i].path, &owner);
+        CHECK(owner == cases[i].owner && !maps && !writes, "%s resolved to %lx, expected %lx",
+              cases[i].name, (unsigned long)owner, (unsigned long)cases[i].owner);
+    }
+
+    acpi_aml_tab[0] = if_hid;
+    acpi_aml_len[0] = sizeof(if_hid) - 1;
+    acpi_naml = 1;
+    n = acpi_hid_i2c_owner(devs, 2);
+    CHECK(n == 1 && !strcmp(devs[0].seg, "TPD9") && devs[0].incomplete && !devs[0].nresource,
+          "a conditional HID over I2C Device with no resource is named and incomplete");
+
+    acpi_aml_walk_init(&walk, null_device, sizeof(null_device) - 1);
+    CHECK(acpi_aml_next(&walk, &term) == 1 && term.op == 0x10 &&
+          acpi_aml_next(&walk, &term) == 1 && term.op == AML_SKIPPED && acpi_aml_next(&walk, &term) == 0,
+          "Device (NullName) is skipped, not taken as its Scope");
+
+    memcpy(acpi_aml_tab, saved_table, sizeof(saved_table));
+    memcpy(acpi_aml_len, saved_len, sizeof(saved_len));
+    acpi_naml = saved_naml;
+}
+
+#define I2C0_PATH "\\_SB.PCI0.I2C0"
+#define I2C1_PATH "\\_SB.PCI0.I2C1"
+#define BRIDGE_HID "\x08_HID\x0C\x41\xD0\x0A\x08"
+#define I2C0_DEV "\x5B\x82\x0F" "I2C0\x08_ADR\x0C\x00\x00\x15\x00"
+#define I2C1_ADR "\x08_ADR\x0C\x01\x00\x15\x00"
+#define I2C1_DEV "\x5B\x82\x0F" "I2C1" I2C1_ADR
+#define I2C0_SCOPE_NAME "\\\x2F\x03_SB_PCI0I2C0"
+#define I2C1_SCOPE_NAME "\\\x2F\x03_SB_PCI0I2C1"
+#define TPMD_PRED "\x93TPMD\x01"                 /* LEqual (TPMD, One) */
+#define OSYS_PRED "\x93OSYS\x0B\xDC\x07"
+#define TOUCH_HID "\x08_HID\x0DPNP0C50\x00"
+#define TOUCH_CID "\x08_CID\x0DPNP0C50\x00"
+#define ELAN_HID "\x08_HID\x0D" "ELAN0001\x00"
+#define SYNA_HID "\x08_HID\x0DSYNA0001\x00"
+#define TOUCH_CRS(ctl, addr) "\x08_CRS\x11\x26\x0A\x23" \
+    "\x8E\x1E\x00\x02\x00\x01\x00\x00\x00\x01\x06\x00\x80\x1A\x06\x00" \
+    addr "\x00" ctl "\x00\x79\x00"
+#define ELAN_PAD "\x5B\x82\x4F\x04TPD0" ELAN_HID TOUCH_CID TOUCH_CRS(I2C1_PATH, "\x15")
+#define SYNA_PAD "\x5B\x82\x4F\x04TPD1" SYNA_HID TOUCH_CID TOUCH_CRS(I2C1_PATH, "\x2C")
+#define TOUCH_PAD "\x5B\x82\x3FTPD0" TOUCH_HID TOUCH_CRS(I2C1_PATH, "\x15")
+#define REGION_EXPR "\x5B\x80" "ICB1\x00\x72" "BAR0\x0A\x84\x00\x0A\x04"
+
+static void check_notebook_cases(void)
+{
+    static const u8 controllers[] = "\x5B\x82\x37" PCI0_PATH BRIDGE_HID I2C0_DEV I2C1_DEV;
+    static const u8 pad_on_i2c1[] = "\x10\x42\x05" I2C1_SCOPE_NAME TOUCH_PAD;
+    static const u8 r1[] = "\x10\x42\x05" I2C0_SCOPE_NAME
+        "\x5B\x82\x3FTPL1" TOUCH_HID TOUCH_CRS(I2C0_PATH, "\x10")
+        "\xA0\x4B\x06" TPMD_PRED "\x10\x42\x06" I2C1_SCOPE_NAME ELAN_PAD;
+    static const u8 r2[] = "\xA0\x4B\x06" TPMD_PRED "\x10\x42\x06" I2C1_SCOPE_NAME ELAN_PAD
+        "\xA1\x45\x06\x10\x42\x06" I2C1_SCOPE_NAME SYNA_PAD;
+    static const u8 r3[] = "\xA0\x28\x92\x93SMD1\x0A\x02"
+        "\x10\x1E" I2C1_SCOPE_NAME "\x08_HID\x0DINT3443\x00";
+    /* DerefOf leaves the If opaque. FMD0's byte value looks like ScopeOp. */
+    static const u8 opaque_scope_hid[] = "\x5B\x82\x4A\x05" PCI0_PATH
+        BRIDGE_HID I2C0_DEV I2C1_DEV
+        "\xA0\x21\x83XXXX\x10\x1A" "I2C1"
+        "\x08" "FMD0\x0A\x10\x08_HID\x0DINT3442\x00";
+    static const u8 r4[] = "\x10\x43\x06" I2C1_SCOPE_NAME TOUCH_PAD
+        "\xA0\x10" OSYS_PRED "\x08_S0W\x0A\x03";
+    static const u8 r5[] = "\xA0\x48\x07\x5B\x12" I2C1_SCOPE_NAME "\x00\x00"
+        "\x10\x42\x06" I2C1_SCOPE_NAME ELAN_PAD;
+    static const u8 r6[] = "\x10\x4F\x06" I2C1_SCOPE_NAME "\x5B\x82\x4C\x05TPD0"
+        TOUCH_HID TOUCH_CRS(I2C1_PATH, "\x15")
+        "\xA0\x1B\\_OSI\x0DWindows 2012\x00\x08HIDX\x0A\x01";
+    static const u8 r7[] = "\x10\x4C\x06" I2C1_SCOPE_NAME "\x5B\x82\x49\x05TPD0"
+        ELAN_HID TOUCH_CRS(I2C1_PATH, "\x15") "\xA0\x17" OSYS_PRED TOUCH_CID;
+    static const u8 r8[] = "\x5B\x82\x41\x05" PCI0_PATH BRIDGE_HID I2C0_DEV
+        "\x5B\x82\x28" "I2C1\x5B\x82\x21" "CHLD" REGION_EXPR
+        "\x08^_ADR\x0C\x01\x00\x15\x00";
+    static const u8 r9[] = "\x5B\x82\x45\x05" PCI0_PATH BRIDGE_HID I2C0_DEV
+        "\x5B\x82\x2C" "I2C1" I2C1_ADR REGION_EXPR "\x08\x2EXXXX_HID\x0A\x01";
+    static const u8 conditional[] = "\xA0\x49\x05" TPMD_PRED
+        "\x5B\x82\x4F\x04\\\x2F\x04_SB_PCI0I2C1TPD0" TOUCH_HID TOUCH_CRS(I2C1_PATH, "\x15");
+    /* Unknown predicate opcode. Only the unread pad contributes a sentinel. */
+    static const u8 opaque[] = "\x10\x42\x05" I2C0_SCOPE_NAME
+        "\x5B\x82\x3FTPL1" TOUCH_HID TOUCH_CRS(I2C0_PATH, "\x10")
+        "\xA0\x46\x06\xFE\x10\x42\x06" I2C1_SCOPE_NAME ELAN_PAD;
+    /* The AML Method takes two arguments. The comparison and arithmetic
+       include a Local, an Arg, a Null target, and a String. */
+    static const u8 method_call[] = "\x14\x08TEST\x02\xA4\x01"
+        "\xA0\x47\x06TEST\x90\x92\x93\x60\x01\x94\x72\x68\x01\x00\x01"
+        "\x0Dx\x00\x10\x42\x05" I2C1_SCOPE_NAME TOUCH_PAD;
+    static const u8 qualified_crs[] = "\x5B\x82\x4E\x05" PCI0_PATH BRIDGE_HID I2C0_DEV
+        "\x5B\x82\x35" "I2C1" I2C1_ADR REGION_EXPR
+        "\x08\\\x2F\x04_SB_PCI0I2C1_CRS\x00";
+    static const u8 parent_alias[] = "\x5B\x82\x48\x05" PCI0_PATH BRIDGE_HID I2C0_DEV
+        "\x5B\x82\x2F" "I2C1\x5B\x82\x28" "CHLD"
+        "\x5B\x82\x21" "SUB0" REGION_EXPR "\x06SRC0^^_ADR";
+    static const struct {
+        const char *case_name;
+        const u8 *dsdt, *ssdt;
+        u32 dsdt_len, ssdt_len;
+        const char *first, *second;
+        u32 i2c1;
+    } cases[] = {
+#define NOTEBOOK_CASE(label, d, s, a, b, owner) \
+        {label, d, s, sizeof(d) - 1, sizeof(s) - 1, a, b, owner}
+        NOTEBOOK_CASE("R1", controllers, r1, "TPL1", "TPD0", 0xA9),
+        NOTEBOOK_CASE("R2", controllers, r2, "TPD0", "TPD1", 0xA9),
+        NOTEBOOK_CASE("R3", r3, pad_on_i2c1, "TPD0", NULL, I2C_OWN_UNKNOWN),
+        NOTEBOOK_CASE("R4", controllers, r4, "TPD0", NULL, 0xA9),
+        NOTEBOOK_CASE("R5", controllers, r5, "TPD0", NULL, 0xA9),
+        NOTEBOOK_CASE("R6", controllers, r6, "TPD0", NULL, 0xA9),
+        NOTEBOOK_CASE("R7", controllers, r7, "TPD0", NULL, 0xA9),
+        NOTEBOOK_CASE("R8", r8, pad_on_i2c1, "TPD0", NULL, I2C_OWN_UNKNOWN),
+        {"R9", r9, NULL, sizeof(r9) - 1, 0, NULL, NULL, 0xA9},
+        NOTEBOOK_CASE("conditional Device", controllers, conditional, "TPD0", NULL, 0xA9),
+        NOTEBOOK_CASE("opaque predicate", controllers, opaque, "TPL1", "", 0xA9),
+        NOTEBOOK_CASE("AML method predicate", controllers, method_call, "TPD0", NULL, 0xA9),
+        {"qualified _CRS", qualified_crs, NULL, sizeof(qualified_crs) - 1, 0,
+         NULL, NULL, I2C_OWN_UNKNOWN},
+        {"ancestor Alias", parent_alias, NULL, sizeof(parent_alias) - 1, 0,
+         NULL, NULL, I2C_OWN_UNKNOWN},
+#undef NOTEBOOK_CASE
+    };
+    const u8 *saved_table[3];
+    u32 saved_len[3], adr, base, len;
+    char hid[9];
+    int i, bus0, result, saved_naml = acpi_naml;
+
+    memcpy(saved_table, acpi_aml_tab, sizeof(saved_table));
+    memcpy(saved_len, acpi_aml_len, sizeof(saved_len));
+    acpi_aml_tab[0] = opaque_scope_hid;
+    acpi_aml_len[0] = sizeof(opaque_scope_hid) - 1;
+    acpi_naml = 1;
+    result = acpi_i2c_path(I2C1_PATH, hid, &adr, &bus0, &base, &len);
+    CHECK(result == -1, "X1 opaque Scope _HID returned %d, expected -1", result);
+
+    for (i = 0; i < (int)ARRAY_SIZE(cases); i++) {
+        static struct acpi_hidi2c devs[4];
+        const char *names[2];
+        u32 owner;
+        int j, n, want;
+        acpi_aml_tab[0] = cases[i].dsdt;
+        acpi_aml_len[0] = cases[i].dsdt_len;
+        acpi_aml_tab[1] = cases[i].ssdt;
+        acpi_aml_len[1] = cases[i].ssdt_len;
+        acpi_naml = cases[i].ssdt ? 2 : 1;
+        if (cases[i].dsdt == r3) {
+            acpi_aml_tab[2] = controllers;
+            acpi_aml_len[2] = sizeof(controllers) - 1;
+            acpi_naml = 3;
+        }
+        names[0] = cases[i].first;
+        names[1] = cases[i].second;
+        want = names[1] ? 2 : names[0] ? 1 : 0;
+        n = acpi_hid_i2c_owner(devs, ARRAY_SIZE(devs));
+        CHECK(n == want, "%s inventory count %d, expected %d", cases[i].case_name, n, want);
+        for (j = 0; j < n && j < want; j++) {
+            const char *path = !strcmp(names[j], "TPL1") ? I2C0_PATH : I2C1_PATH;
+            CHECK(!strcmp(devs[j].seg, names[j]), "%s entry %d is '%s', expected '%s'",
+                  cases[i].case_name, j, devs[j].seg, names[j]);
+            if (*names[j])
+                CHECK(!devs[j].incomplete && devs[j].nresource == 1 &&
+                      !strcmp(devs[j].resource[0].path, path), "%s %s retains its controller resource",
+                      cases[i].case_name, names[j]);
+            else
+                CHECK(devs[j].incomplete && !devs[j].nresource, "%s trailing incomplete marker",
+                      cases[i].case_name);
+        }
+        i2c_bus_mode(I2C_OWN_NONE);
+        i2c_resolve(I2C0_PATH, &owner);
+        CHECK(owner == 0xA8, "%s I2C0 owner %lx, expected A8", cases[i].case_name, (unsigned long)owner);
+        i2c_resolve(I2C1_PATH, &owner);
+        CHECK(owner == cases[i].i2c1, "%s I2C1 owner %lx, expected %lx",
+              cases[i].case_name, (unsigned long)owner, (unsigned long)cases[i].i2c1);
+        CHECK(!maps && !writes, "%s resolver leaves hardware untouched", cases[i].case_name);
+    }
+    memcpy(acpi_aml_tab, saved_table, sizeof(saved_table));
+    memcpy(acpi_aml_len, saved_len, sizeof(saved_len));
+    acpi_naml = saved_naml;
+}
+
+static void check_legacy_reopen(struct pcidev pci)
+{
+    struct i2cbus *first, *firmware;
+    int i, before = maps, before_psat = psat_maps;
+
+    first = i2c_bus_pci(&pci);
+    CHECK(first && maps == before + 1, "first legacy PCI open maps the BAR");
+    firmware = i2c_bus_get("\\_SB.IAC1");
+    CHECK(firmware && maps == before + 2 && psat_maps == before_psat + 1,
+          "first legacy ACPI open maps the controller and PSAT");
+    for (i = 0; i < 3; i++) {
+        i2c_bus_off_one(0xA9, 0);
+        i2c_bus_off_one(I2C_OWN_NONE, 0);
+        psat_reg = 3;
+        /* Reopen in reverse order so each controller must find its cached slot. */
+        CHECK(i2c_bus_get("\\_SB.IAC1") == firmware && maps == before + 2 &&
+              psat_maps == before_psat + 1 && psat_reg == 0,
+              "legacy ACPI reopen reuses the controller and PSAT mappings");
+        CHECK(i2c_bus_pci(&pci) == first && maps == before + 2,
+              "legacy PCI reopen reuses an unchanged BAR mapping");
+    }
+    before = maps;
+    for (i = 0; i < 4; i++) {
+        i2c_bus_off_one(0xA9, 0);
+        pci.bar[0] += 0x4000;
+        CHECK(i2c_bus_pci(&pci) == first && maps == before + i + 1,
+              "a moved legacy BAR maps once in the same slot");
+        i2c_bus_off_one(0xA9, 0);
+        CHECK(i2c_bus_pci(&pci) == first && maps == before + i + 1,
+              "the moved legacy BAR is reused on the next reopen");
+    }
+    i2c_bus_off_one(0xA9, 0);
+    pci.bar[0] += 0x4000;
+    CHECK(!i2c_bus_pci(&pci) && maps == before + 4,
+          "a fifth legacy BAR remap is refused without mapping");
+    i2c_bus_off(0);
+}
+
+int main(void)
+{
+    static u8 aml[2048], extra[512];
+    static const u8 truncated[] = {0x10, 0x07, 0x2F, 0x02, 'A', 'B', 'C', 'D'};
+    char path[64];
+    struct aml_walk walk;
+    struct aml_term term;
+    struct acpi_hidi2c hiddevs[2];
+    struct i2cbus *first;
+    u32 psat;
+    int i, n, m, before;
+    FILE *f = fopen("owners.aml", "rb");
+    if (!f) return 1;
+    acpi_aml_tab[0] = aml;
+    acpi_aml_len[0] = (u32)fread(aml, 1, sizeof(aml), f);
+    fclose(f);
+    f = fopen("duplicate.aml", "rb");
+    if (!f) return 1;
+    acpi_aml_tab[1] = extra;
+    acpi_aml_len[1] = (u32)fread(extra, 1, sizeof(extra), f);
+    fclose(f);
+    acpi_naml = 1;
+    nconfig = 3;
+    fill(0, 0, 0x15, 0, 0xF1201000);
+    fill(1, 0, 0x15, 1, 0xF1203000);
+    fill(2, 4, 0x11, 0, 0xF1101000);
+    check_namespace_scans();
+    check_review_cases();
+    check_opaque_cases();
+    check_notebook_cases();
+    expect("\\_SB.PCI0.CTL0", 0xA8);
+    expect("\\_SB_.PCI0.I2C1", 0xA9);
+    expect("\\_SB.AMDC", I2C_OWN_NONE);
+    expect("\\_SB.AMDD", I2C_OWN_UNKNOWN);
+    expect("\\_SB.PCI0.NOTH", I2C_OWN_UNKNOWN);
+    expect("\\_SB.PCIX.I2C2", I2C_OWN_UNKNOWN);
+    expect("\\_SB.PCIX.CTLX", I2C_OWN_UNKNOWN);
+    expect("\\_SB.OTHER.I2C1", I2C_OWN_UNKNOWN);
+    expect("\\_SB.PCI0.ALS1", I2C_OWN_UNKNOWN);
+    expect("I2C1", I2C_OWN_UNKNOWN);
+
+    /* the usual function map follows the PCH of the LPC bridge */
+    CHECK(pch_kind(0x9D48) == 1 && pch_kind(0xA143) == 1 && pch_kind(0xA2C4) == 1, "Sunrise Point and Kaby Lake LPC ids");
+    CHECK(pch_kind(0x5AE8) == 2 && pch_kind(0x31E8) == 2, "Apollo Lake and Gemini Lake LPC ids");
+    CHECK(pch_kind(0x9D84) == 0 && pch_kind(0x0000) == 0, "a Cannon Lake LPC id keeps the plain map");
+    CHECK(usual_devfn(0, 2) == 0xB0 && usual_devfn(3, 2) == 0xB3 && usual_devfn(4, 2) == 0xB8 &&
+          usual_devfn(7, 2) == 0xBB, "Apollo Lake and Gemini Lake: I2C0-3 at 16.0-3, I2C4-7 at 17.0-3");
+    CHECK(usual_devfn(4, 1) == 0xCA && usual_devfn(4, 0) == 0xC8, "Skylake moves I2C4 to 19.2, Cannon Lake does not");
+    nconfig = 4;
+    fill(3, 0, 0x16, 1, 0xF1601000);
+    config[3].cls = 0x11;
+    config[3].device = 0x31AE;
+    lpc_id = 0x31E8;
+    expect("\\_SB_.PCI0.I2C1", 0xB1);          /* Gemini Lake: I2C1 is function 16.1 of class 1180h */
+    lpc_id = 0x5AE8;
+    expect("\\_SB_.PCI0.I2C1", 0xB1);
+    lpc_id = 0x9D84;
+    expect("\\_SB_.PCI0.I2C1", 0xA9);          /* Cannon Lake: the plain map, 15.1 */
+    nconfig = 5;
+    fill(4, 0, 0x17, 1, 0xF1409000);
+    config[4].cls = 0x11;
+    config[4].device = 0x31BC;                  /* class 1180h, not a listed I2C id */
+    lpc_id = 0x31E8;
+    expect("\\_SB_.PCI0.I2C5", I2C_OWN_UNKNOWN);   /* _HID 80865AAC, no _ADR, _CRS = the BAR of that 31BC: not claimed through ACPI */
+    config[4].device = 0x31B0;
+    expect("\\_SB_.PCI0.I2C5", 0xB9);
+    lpc_id = 0;
+    nconfig = 3;
+    acpi_aml_walk_init(&walk, truncated, sizeof(truncated));
+    CHECK(acpi_aml_next(&walk, &term) == -1, "truncated MultiNamePrefix is rejected");
+    for (i = 0; i < 6; i++) {
+        sprintf(path, "\\_SB.DYN%d", i);
+        expect(path, I2C_OWN_UNKNOWN);
+    }
+    config[0].vendor = 0x1234;
+    expect("\\_SB.PCI0.CTL0", I2C_OWN_UNKNOWN);
+    config[0].vendor = 0x8086;
+    nconfig = 4;
+    fill(3, 0, 0x15, 3, 0xF1501000);
+    config[3].vendor = 0x1234;
+    expect("\\_SB.PCI0.I2C3", I2C_OWN_NONE);
+    config[3].bar[0] = 0xF1401000;
+    expect("\\_SB.PCI0.I2C3", I2C_OWN_UNKNOWN);
+    nconfig = 3;
+    acpi_naml = 2;
+    expect("\\_SB.PCI0.I2C1", I2C_OWN_UNKNOWN);
+    acpi_naml = 1;
+    config[2].bar[0] = 0xF1302000;  /* 8 KB bound overlaps the tail of the ACPI window */
+    expect("\\_SB.AMDC", I2C_OWN_UNKNOWN);
+    config[2].bar[0] = 0;
+    expect("\\_SB.AMDC", I2C_OWN_UNKNOWN);
+    config[2].bar[0] = 0xF1202000;  /* 8 KB bound overlaps I2C1 on another bus */
+    expect("\\_SB.PCI0.I2C1", I2C_OWN_UNKNOWN);
+    config[2].bar[0] = 0xF1101000;
+    config[1].bar[0] = 0;
+    expect("\\_SB.PCI0.I2C1", I2C_OWN_UNKNOWN);
+    config[1].bar[0] = 0xF1203000;
+    scan_full = 1;
+    expect("\\_SB.AMDC", I2C_OWN_UNKNOWN);
+    scan_full = 0;
+    n = acpi_hid_i2c_owner(hiddevs, 2);
+    CHECK(n == 1 && hiddevs[0].nresource == 1, "the DSDT child has one controller resource");
+    f = fopen("scope.aml", "rb");
+    if (!f) return 1;
+    acpi_aml_len[1] = (u32)fread(extra, 1, sizeof(extra), f);
+    fclose(f);
+    acpi_naml = 2;
+    n = acpi_hid_i2c_owner(hiddevs, 2);
+    CHECK(n == 1 && hiddevs[0].nresource == 2 &&
+          hiddevs[0].resource[0].addr == hiddevs[0].resource[1].addr &&
+          strcmp(hiddevs[0].resource[0].path, hiddevs[0].resource[1].path),
+          "an SSDT Scope retains an alternate ResourceSource for the same address");
+    f = fopen("speed.aml", "rb");
+    if (!f) return 1;
+    acpi_aml_len[1] = (u32)fread(extra, 1, sizeof(extra), f);
+    fclose(f);
+    n = acpi_hid_i2c_owner(hiddevs, 2);
+    CHECK(n == 1 && hiddevs[0].incomplete && hiddevs[0].nresource == 1,
+          "invalid I2C speed marks the resource collection incomplete");
+    f = fopen("scope-hid.aml", "rb");
+    if (!f) return 1;
+    acpi_aml_len[1] = (u32)fread(extra, 1, sizeof(extra), f);
+    fclose(f);
+    n = acpi_hid_i2c_owner(hiddevs, 2);
+    CHECK(n == 2 && !strcmp(hiddevs[1].seg, "EXT0") && !strcmp(hiddevs[1].hid, "ELAN0001") &&
+          hiddevs[1].nresource == 1, "an SSDT Scope supplies both HID-over-I2C identity and resource");
+    if (n == 2 && hiddevs[1].nresource == 1) expect(hiddevs[1].resource[0].path, I2C_OWN_UNKNOWN);
+    CHECK(acpi_hid_i2c(hiddevs, 2) == 1 && !strcmp(hiddevs[0].seg, "MIX0"),
+          "legacy discovery keeps the original Device-body matches");
+    acpi_naml = 1;
+
+    i2c_bus_mode(I2C_OWN_NONE);
+    first = i2c_bus_get("\\_SB.AMDC");
+    CHECK(first && i2c_bus_owner(first) == I2C_OWN_NONE && maps == 1 && !writes,
+          "ACPI-only open uses the verified owner and does not program PCI");
+    CHECK(!i2c_bus_get("\\_SB.PCI0.I2C1") && maps == 1, "AML lookup cannot open a PCI-owned controller");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    CHECK(i2c_bus_get("\\_SB.AMDC") == first && maps == 1, "ACPI-only slot reuses an unchanged window");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+
+    CHECK(!acpi_dev_field("\\_SB.IAC0", "PSAT", &psat) && psat == 0xF1201000,
+          "the legacy field lookup finds the same-named region in the PCI window");
+    CHECK(i2c_bus_get("\\_SB.IAC0") && !psat_maps && psat_reg == 3,
+          "Intel ACPI-only open cannot map or write PSAT in the PCI window");
+    before = maps;
+    for (i = 0; i < 6; i++) {
+        intel_registers[0x7FC / 4] = 0x13;
+        CHECK(i2c_bus_get("\\_SB.IAC1") && maps == before + 1 && !psat_maps &&
+              intel_registers[0x7FC / 4] == 0x10, "Intel ACPI-only reopen clears PSAT through the cached page");
+        i2c_bus_off_one(I2C_OWN_NONE, 0);
+    }
+
+    i2c_bus_mode(0xA8);
+    before = maps;
+    bad_component = 1;
+    CHECK(!i2c_bus_pci(&config[0]) && maps == before + 1, "failed initialization retains its mapping");
+    bad_component = 0;
+    registers[0xFC / 4] = 0x44570140;
+    config[0].device = 0xA368;                  /* a listed Cannon Lake controller, 216 MHz input clock */
+    first = i2c_bus_pci(&config[0]);
+    CHECK(first != NULL && maps == before + 1, "retry reuses the mapping");
+    CHECK(registers[0x1C / 4] == 191 && registers[0x20 / 4] == 345 && registers[0x7C / 4] == 65,
+          "no firmware counts: fast mode SCL counts and SDA hold come from the 216 MHz clock (%lu %lu %lu)",
+          (unsigned long)registers[0x1C / 4], (unsigned long)registers[0x20 / 4], (unsigned long)registers[0x7C / 4]);
+    if (first) {
+        u8 command = 0x42;
+        interrupted_bus = first;
+        interrupt_transfer = 1;
+        registers[IC_RAW_INTR / 4] = INTR_STOP_DET;
+        CHECK(i2c_xfer(first, 0x15, &command, 1, NULL, 0) == -1 &&
+              !interrupt_transfer && !first->transferring && !retired_accesses,
+              "revoked DesignWare transfer aborts without accessing the old BAR");
+        i2c_bus_off_one(0xA8, 0);
+        bar_retired = 0;
+        CHECK(i2c_bus_pci(&config[0]) == first &&
+              i2c_xfer(first, 0x15, &command, 1, NULL, 0) == 0,
+              "reopening the bus restores transfers");
+        {
+            unsigned ack = 0;
+            registers[IC_RXFLR / 4] = 1;
+            registers[IC_RAW_INTR / 4] = INTR_STOP_DET;
+            CHECK(!i2c_discovery_probe(first, 0x15), "one-byte STOP-complete read proves ACK");
+            registers[IC_RAW_INTR / 4] = INTR_TX_ABRT;
+            registers[IC_TX_ABRT_SOURCE / 4] = 1;
+            CHECK(i2c_discovery_probe(first, 0x15) == 1, "address NACK is a classified negative");
+            registers[IC_TX_ABRT_SOURCE / 4] = (3UL << 23) | 1;
+            CHECK(i2c_discovery_probe(first, 0x15) == 1,
+                  "address NACK remains classified with a FIFO flush count");
+            registers[IC_TX_ABRT_SOURCE / 4] = 0x1000;
+            CHECK(i2c_discovery_probe(first, 0x15) < 0, "arbitration loss is inconclusive");
+            i2c_store_fallback(first, 1, 1);
+            CHECK(i2c_cached_fallback(0xA8, 0xA8, &ack) && ack == 1,
+                  "published controller exposes cached ACK bits");
+            i2c_bus_off_one(0xA8, 0);
+            CHECK(i2c_bus_pci(&config[0]) == first &&
+                  !i2c_cached_fallback(0xA8, 0xA8, &ack) && !ack,
+                  "reopened controller discards old discovery evidence");
+        }
+        i2c_bus_off_one(0xA8, 0);
+        bar_retired = 1;
+        CHECK(i2c_xfer(first, 0x15, &command, 1, NULL, 0) == -1 && !retired_accesses,
+              "retired DesignWare slot rejects a transfer without register access");
+        bar_retired = 0;
+    }
+    /* only the standard mode pair from firmware: fast mode still comes from the clock */
+    sscn[0] = 500; sscn[1] = 600;
+    registers[0x7C / 4] = 0;
+    CHECK(i2c_bus_pci(&config[0]) == first && registers[0x14 / 4] == 500 && registers[0x18 / 4] == 600 &&
+          registers[0x1C / 4] == 191 && registers[0x20 / 4] == 345,
+          "only SSCN from firmware: fast mode counts from the 216 MHz clock (%lu %lu)",
+          (unsigned long)registers[0x1C / 4], (unsigned long)registers[0x20 / 4]);
+    i2c_bus_off_one(0xA8, 0);
+    /* a controller older than 1.11a has no SDA hold register: it is not written */
+    comp_version = 0x3131302A; registers[0xF8 / 4] = comp_version;
+    registers[0x7C / 4] = 0;
+    CHECK(i2c_bus_pci(&config[0]) == first && registers[0x7C / 4] == 0, "SDA hold not written before component version 1.11a");
+    i2c_bus_off_one(0xA8, 0);
+    comp_version = 0x3131332A; registers[0xF8 / 4] = comp_version;
+    sscn[0] = 500; sscn[1] = 0;
+    CHECK(i2c_bus_pci(&config[0]) == first && registers[0x14 / 4] == 926 && registers[0x18 / 4] == 1079,
+          "incomplete SSCN: both standard mode counts from the 216 MHz clock (%lu %lu)",
+          (unsigned long)registers[0x14 / 4], (unsigned long)registers[0x18 / 4]);
+    i2c_bus_off_one(0xA8, 0);
+    sscn[0] = sscn[1] = 0;
+    CHECK(i2c_bus_pci(&config[0]) == first, "reopened with the newer component version");
+    i2c_bus_off_one(0xA8, 0);
+    CHECK(i2c_bus_pci(&config[0]) == first && maps == before + 1, "same BAR reuses the same slot");
+    for (i = 0; i < 4; i++) {
+        i2c_bus_off_one(0xA8, 0);
+        config[0].bar[0] += 0x4000;
+        i2c_bus_mode(0xA8);
+        CHECK(i2c_bus_pci(&config[0]) == first && maps == before + i + 2, "moving BAR maps in the same slot");
+    }
+    i2c_bus_off_one(0xA8, 0);
+    config[0].bar[0] += 0x4000;
+    m = maps;
+    CHECK(!i2c_bus_pci(&config[0]) && maps == m, "fifth remap fails without allocating");
+    {
+        struct pcidev c = config[0];
+        /* class 0C80h as before; class 1180h only for an Intel I2C controller id (Gemini Lake 31AC..31BA) */
+        c.cls = 0x0C; c.sub = 0x80; c.vendor = 0x8086; c.device = 0x0F41;
+        CHECK(i2c_pci_class(&c), "class 0C80h accepted");
+        c.cls = 0x11; c.device = 0x31AC;
+        CHECK(i2c_pci_class(&c), "class 1180h, Gemini Lake 31AC accepted");
+        c.device = 0x31BA;
+        CHECK(i2c_pci_class(&c), "class 1180h, Gemini Lake 31BA accepted");
+        c.device = 0xA368;
+        CHECK(i2c_pci_class(&c), "class 1180h, Cannon Lake A368 accepted");
+        c.device = 0x5AAC;
+        CHECK(i2c_pci_class(&c), "class 1180h, Broxton 5AAC accepted");
+        c.device = 0x9D31;
+        CHECK(!i2c_pci_class(&c), "class 1180h, Sunrise Point thermal 9D31 refused");
+        c.device = 0x31BC;
+        CHECK(!i2c_pci_class(&c), "class 1180h, 31BC (not an I2C function) refused");
+        c.device = 0x1234;
+        CHECK(!i2c_pci_class(&c), "class 1180h, an unlisted id refused");
+        c.device = 0x31AC; c.sub = 0x00;
+        CHECK(!i2c_pci_class(&c), "class 1100h refused");
+        c.sub = 0x80; c.vendor = 0x1022;
+        CHECK(!i2c_pci_class(&c), "class 1180h of another vendor refused");
+    }
+    legacy_open = 1;
+    i2c_bus_mode(I2C_OWN_ALL);
+    first = i2c_bus_pci(&config[0]);
+    CHECK(first && i2c_bus_owner(first) == 0xA8 && i2c_bus_live(0xA8, 0xA8) == first,
+          "legacy PCI setup and interface lookup use the same owner");
+    if (first) {
+        struct i2cbus *firmware = i2c_bus_get("\\_SB.AMDC");
+        u8 command = 0x42;
+        u32 f = irq_save();
+        i2c_bus_revoke(0xA8);
+        irq_restore(f);
+        CHECK(firmware && i2c_bus_owner(firmware) == I2C_OWN_NONE,
+              "legacy firmware setup uses the firmware owner");
+        i2c_bus_off_one(0xA8, 0);
+        CHECK(!i2c_bus_live(0xA8, 0xA8) && firmware &&
+              i2c_bus_live(I2C_OWN_NONE, firmware->phys) == firmware,
+              "legacy software STOP retires only its own bus slot");
+        CHECK(i2c_bus_pci(&config[0]) == first, "legacy START reopens the retired slot");
+        registers[IC_RAW_INTR / 4] = INTR_STOP_DET;
+        CHECK(i2c_xfer(first, 0x15, &command, 1, NULL, 0) == 0,
+              "reopening the legacy bus restores transfers");
+    }
+    i2c_bus_off(0);
+    check_legacy_reopen(config[1]);
+    check_transfer_trace();
+    check_deciding_transfer_trace();
+    check_scoped_transfer_trace();
+    printf("I2C resolver and mappings: %s\n", fails ? "FAILED" : "ok");
+    return fails != 0;
+}

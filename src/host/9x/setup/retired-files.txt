@@ -1,0 +1,11 @@
+# These pointer files were built by the platform. Platform Setup keeps their
+# names and hashes so it can recognise and remove them on upgrade.
+# They now come from winhid as RDCMOU.DRV, RDCMO12.DRV and RDCWHL.EXE.
+# SHA-256 hashes are for the files produced by the last platform build that
+# carried them. The two INF files have no stored size or hash.
+# name size sha256 replaced-by
+PLATMOU.DRV 3616 b727dba67704f2e308e8d86afbc9e854d51e8a976d0933654fa1c5e46a814814 RDCMOU.DRV
+PLATMO12.DRV 4322 916e7b3762dc6a5419b2f35590ac5082a57140fca1c8e30b0227db97893f3885 RDCMO12.DRV
+PLATWHL.EXE 8008 ada88e1b454c6f43c1cdcf551d87fcba57de3856bb8a031ddce9022a901cbab1 RDCWHL.EXE
+PLATMOU.INF - - -
+OEMSETUP.INF - - -

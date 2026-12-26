@@ -1,0 +1,12 @@
+# Text files: ASCII, CRLF in the working tree
+* text=auto eol=crlf
+
+# The built files under free/ are stored byte for byte, to hash as SHA256.TXT lists them.
+free/** -text
+SHA256.TXT -text
+# Windows command scripts and INFs need CRLF
+*.cmd text eol=crlf
+*.inf text eol=crlf
+
+# QEMU patches apply to a tree with LF line endings: kept byte for byte
+*.patch -text

@@ -1,0 +1,50 @@
+# layout.txt - the files the module tests need, staged as WINUSB 1.4 laid
+# them out. Three columns per line: this repository's path, WINUSB 1.4's
+# path under src/, and the SHA-256 of the file here. The hash is of the
+# file's bytes with CRLF line endings normalised to LF, so it reads the
+# same whatever line endings a checkout gives the working tree. stage.py
+# checks each hash before it copies; a file changed here without this map
+# being updated stops the run.
+# tp.h is carried by all three test folders; the copies are identical and
+# stage as one file (src/tests/host/tp/tp.h).
+#
+src/common/winusb9x/ptp.c src/core/ptp.c dfb4d7d49d4bc78d1adbfbf16654feeec1b9b4c795854a96999b11cb27e673ab
+# Identity collector and aml helpers now shared through src/common/acpiident.
+src/common/winusb9x/acpi.c src/core/acpi.c 52f27a2883a87689be9c3a0fd1257db6f9462daefb7b9eba83a58edfed2b8832
+src/common/acpiident/acpi_pnp0c50.inc src/acpiident/acpi_pnp0c50.inc f5a8545b5345094b43c45f93aaca59599769a8a97d73cb54c6b544686f5b5345
+src/common/acpiident/acpi_pkglen.inc src/acpiident/acpi_pkglen.inc 986eabcf4187a87372c15bb129d85f3eabaab76212a489c4764296f538bc7f28
+src/common/acpiident/acpi_name_id.inc src/acpiident/acpi_name_id.inc a98e156add74a700737acaaeb4d57bc8574665b741966120d06ea0b8ef6b9a68
+src/common/acpiident/acpi_aml_const.inc src/acpiident/acpi_aml_const.inc a616d566729225c1082e30280d8b47ca3352629dc209ed80d12d1ad629c56247
+src/common/acpiident/acpi_aml_arg.inc src/acpiident/acpi_aml_arg.inc ae50477bf25f432e801823f4d67ff1fcbe68a785c39ce9ae17e888f7dd22eb2b
+src/common/acpiident/acpi_single_return.inc src/acpiident/acpi_single_return.inc 5c0c466ff7a8b469cf5e50285ac8874fe29eed677880fb856153881cb25fe404
+src/common/acpiident/acpi_ident.inc src/acpiident/acpi_ident.inc 97eda82178b4aa9c3f88c7bdb7f569e4748f41ea6e33400c88b36007a5da3a25
+src/common/winusb9x/acpigpio.c src/core/acpigpio.c 209ff08ebba5339075fb32cef39281db89a8db1ebfd71540def23f580ddb40eb
+src/common/winusb9x/acpi_int.h src/core/acpi_int.h 089b7282e28636788fb27f37e6b0eec0be45e5f96ac6bc9ff552302c2709814a
+src/common/acpiident/acpi_ident_types.h src/acpiident/acpi_ident_types.h a1825191c8e37c20f358bd9d887470ef8bbafab5e9e4ef4470eecc46b2fb0331
+src/common/winusb9x/acpi.h src/core/acpi.h 632cd7f6e8988664680d48650e5fb5fd9f02afd5470d0e4b1333d274338dcd18
+src/i2c/i2chid/i2c.c src/core/i2c.c cfaca22c1de4ec3b26cfc2d1ebf20464c8ef7b05d6da480159455a95f205a95c
+src/i2c/i2chid/i2cbus.h src/core/i2cbus.h 61774b7396b45c37d1c19865b0cda99c0071c2b4cb024fa779cab85d2d36e1c6
+src/smbus/smbtp/smbtp.c src/core/smbtp.c 590e3ec247f9e7504f76663c69c5502019346c15f4c085c6b8ea89a6bb2bf669
+src/input/ps2tp/ps2tp.c src/core/ps2tp.c 2898531bcf95664e93756c6cebe0aa9955c9b0124f65e0f47a5367b8ffffa8ba
+src/i2c/i2chid/test/i2ctest.c src/tests/host/tp/i2ctest.c 10257d431ef6d756d8a7b54bd0ccdd82960dbf2dc84ecb16fd34c3d24f5244d5
+src/i2c/i2chid/test/acpitest.c src/tests/host/tp/acpitest.c f40ccdcd4204ded63da2ce4296a3538718d747f0a53ebcd40f4872ac3d06c2c4
+src/i2c/i2chid/test/acpiidtest.c src/tests/host/tp/acpiidtest.c e9e7855c4a9afdfec4e27c24666bf6ae1f65fb71893afb10ea3da283c20dc7d1
+src/i2c/i2chid/test/acpiidtables.inc src/tests/host/tp/acpiidtables.inc bce542ac1ca278eac23a7e31bc221400c1abcf0c7b4bf1f9c76cb0e7adb6723b
+src/i2c/i2chid/test/tp.h src/tests/host/tp/tp.h 853d5123c082aa9ada891222aaa2b1fcf102c4eaf7c82a3c898eb733f2fec3b5
+src/smbus/smbtp/test/smbtest.c src/tests/host/tp/smbtest.c 29b52578704482e6fa4bce4fe70ff79585e0db4746a063c329bd19a0cc6b863c
+src/smbus/smbtp/test/tp.h src/tests/host/tp/tp.h 853d5123c082aa9ada891222aaa2b1fcf102c4eaf7c82a3c898eb733f2fec3b5
+src/input/ps2tp/test/ps2test.c src/tests/host/tp/ps2test.c 0b3386e3b872508f13338db1ae95911984dc13a649ce3a30083ca73232861bea
+src/input/ps2tp/test/tp.h src/tests/host/tp/tp.h 853d5123c082aa9ada891222aaa2b1fcf102c4eaf7c82a3c898eb733f2fec3b5
+src/i2c/i2chid/dwi2c.c src/core/dwi2c.c c559e744d05d25bd30d218ff2b4a4a3978ed84a4af40cc128f1f3502b9287954
+src/host/9x/core/hidmouse.c src/core/hidmouse.c 4326fe43402f0272bcc2f5980e57bc5abce6402ff6f3983c7ad3e52a02600653
+src/i2c/i2chid/test/ownertest.c src/tests/host/tp/ownertest.c 7aaf2614986a8480f4a54e297a11d91f445ca0ca44208a6aef93a409cb8db911
+src/i2c/i2chid/test/resolvetest.c src/tests/host/tp/resolvetest.c 960c229ad17a6896f096188cc3fd22d55fc03e9d6ec10281cfb921de86ec71e6
+src/i2c/i2chid/i2cif.h src/core/i2cif.h 2c2ce3dd9694f6152cdd6b64f3fb421c646522e2f01b77440c1156744a3d11b9
+src/i2c/i2chid/i2cif.c src/core/i2cif.c b8d3d3504b7f14ce7907be95263f093f52ac733056d59ba10ed0d449fdf56d03
+src/i2c/i2chid/test/i2cif_stub.h src/tests/host/tp/i2cif_stub.h 354a5e75d43b051c6320ab4f97ff12cc6898f55e75f5da659e416f62210c1705
+src/i2c/i2chid/test/i2cif_test.c src/tests/host/tp/i2cif_test.c f15ce9e6025a254d44b4c3125c814f1319be14452ce9105c7830092a0cdb6a8f
+src/i2c/i2chid/i2cif_private.h src/core/i2cif_private.h 6f333015bbc654f0d85644a18a54e08d1280115025e1105335b2492c118d0fb2
+src/i2c/i2chid/test/gpiotest.c src/tests/host/tp/gpiotest.c ea7ba517e9812bf8560bdf5c3af97eb34ebd12e16021c4d301cb9f847cf95ecc
+src/i2c/i2chid/gpio.c src/core/gpio.c c819464b75856893a2e8131d66c2da5b14b4f30c776f37add3b710669cb39a6d
+src/i2c/i2chid/gpiotab.h src/core/gpiotab.h 7ca6fcaf5df73bc723c3feac2f631f1663bc12f035f1d82db1679db7fcc97950
+src/common/winusb9x/platpublish.h src/core/platpublish.h f1d95f82c14e7dc476e5ad5dc869a6a3831a85dbcfdccb2984b056dc2099ea16

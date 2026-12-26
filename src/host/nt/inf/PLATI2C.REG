@@ -1,0 +1,17 @@
+REGEDIT4
+; PLATI2C.REG - register plati2c.sys on Windows NT 4.0.
+; See docs/using/nt3-4-install.md for install and removal.
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\plati2c]
+"Type"=dword:00000001
+"Start"=dword:00000001
+"ErrorControl"=dword:00000001
+"Group"="Base"
+"ImagePath"="System32\\drivers\\plati2c.sys"
+
+[HKEY_LOCAL_MACHINE\System\CurrentControlSet\Services\plati2c\Parameters]
+"I2cHidAml"=dword:00000001
+"I2cHidGpio"=dword:00000001
+"PciReloc"=dword:00000001
+"BootWaitMs"=dword:00000000
+"DebugLevel"=dword:00000002

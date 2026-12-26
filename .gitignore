@@ -1,0 +1,23 @@
+# Toolchains, installed per host (src/<driver>/build.cmd)
+/tools/
+
+# Build output
+/out/
+obj/
+*.obj
+*.map
+*.lnk
+*.err
+build*.log
+__pycache__/
+*.py[cod]
+
+# Editor and scratch files
+*.tmp
+*.bak
+*.swp
+*~
+.vscode/
+
+# Released files are tracked whatever their type
+!/free/**

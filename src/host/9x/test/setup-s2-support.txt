@@ -1,0 +1,15 @@
+S2 complete device_cases
+S2 complete windows_cases
+S2 complete deferred_creation
+S2 complete detection_case
+S2 complete mover_cases
+S2 complete dos_plan_cases
+S2 complete windows_plan_cases
+S2 complete ini_options_cases
+S2 complete option_projections
+S2 complete s2_option_cases
+S2 complete resident_cases
+S2 complete publication_cases
+S2 complete startup_cases
+S2 complete startup_boundary_cases
+S2 complete s2_boot_cases

@@ -1,0 +1,74 @@
+# layout.txt - the files stage.py lays out under WINUSB's paths.
+# One line per file: <repository path> <WINUSB path> <SHA-256>.
+# The hash is over the file with CRLF turned into LF.  A file arrived here
+# unchanged carries the snapshot's hash; a file changed here carries its own
+# hash and a trailing comment saying it differs from the snapshot and why.
+
+# host headers (src/host/nt)
+src/host/nt/usbos.h src/nt/src/usbos.h a8866cf583d42c04e3fe04581837276aa56f5a93da49622f6abf60fbd356628f # differs from WINUSB 1.4: reduced (store, entropy, firmware files, OS_EVENT gone), and under _MSC_VER ULONGLONG is unsigned __int64 (MSVC 6.0 has no long long); NT MMIO calls fixed-width accessors
+src/host/nt/winusbnt.h src/nt/src/winusbnt.h a913ab65c8dc0d118789d876e3660211b9ec14e89f114af7f4ada54e1cc47c78 # differs from WINUSB 1.4: reduced to the utilities, error values and I2C HID / PCI relocation entries
+src/host/nt/winusbver.h src/nt/src/winusbver.h 4eeee10265b12e74bd26c5281044d53a21233763dab949660e930ca074845fc6
+src/host/nt/usbinput.h src/nt/src/usbinput.h ce3765af23169c6cfcd1d1a1a61840c2a7ca257693eef61d858b5708a6762b80 # input source-binding declarations
+
+src/host/nt/platimg.h src/nt/src/platimg.h f45a8e96d8ef709c511ba8820262f9efa262bbc01448c0c94d69d7d9eb7de8bf # new: per-image lifecycle, input operations and host control IOCTL
+
+# host I2C sources
+src/host/nt/img_i2c.c src/nt/src/img_i2c.c d9ef693d742895e0de45ca7949282b9ab74e30e29d98d1510d1994b0dbd5aab7 # legacy NT limited logical publication
+src/host/nt/i2cif.h src/nt/src/i2cif.h 9197ae28f9dcc44b340923f065a64296735a0567c66c1a47d90727ca0793512a # record 0004 I2C split
+src/host/nt/i2cif.c src/nt/src/i2cif.c 5c1cfbcf8feea4fd7717ce7a3943a3ad155ec2eb35293535edf39037a0fe2d5d # legacy NT limited logical publication
+src/host/nt/platpm.h src/nt/src/platpm.h 131e84b59f3bc395eb3d22fe80cc3cc61e48852d14fdcbb5ed97f24a96ee41d5 # new: the power management and PCI inventory entries
+
+# modules: firmware tables and AML (src/common/winusbnt)
+src/common/winusbnt/acpi.c src/nt/src/acpi.c afa59a0e5268a9b564fbb2bdc644b1a8a706e9f3c335f468d4032ac0415e2e9d # adapted for I2C and HID WDM, with a legacy identity view and AcpiTableFlags
+src/common/winusbnt/acpi.h src/nt/src/acpi.h 3c5cbf927893ff139a1d0953d6fda0b727048f6c1878c6cbac7a33bc6eb9fb7f # adapted for I2C and HID WDM
+src/common/winusbnt/aml.c src/nt/src/aml.c fe84040e3109408eea11eed4ee30a30c690e383dd64b8df443e430d27fb7b52e # differs from WINUSB 1.4: rewritten loader and evaluator for real firmware tables, with captured writes, a rehearsal before real writes, and bounds on steps, delay, memory and names
+src/common/winusbnt/aml.h src/nt/src/aml.h 052a07f5c4055e3a9a7c2aa6671785f3b1ed9f1f1f45bd971bdc236dcd960189 # differs from WINUSB 1.4: bounded namespace paths, PCI namespace routing and initialized AML restriction scopes
+
+# modules: I2C bus and controller (src/i2c/i2chidnt)
+src/i2c/i2chidnt/i2clegacy.c src/nt/src/i2clegacy.c 7e144e27622c7f1933082d168d9c2604d5cdea7f8ccc994132c2579a48bf4835 # record 0004 I2C split
+src/i2c/i2chidnt/i2cctrl.c src/nt/src/i2cctrl.c 6faf8134a26b17273c11054d022b9aad38d50c772a2fd26d6a3cfb922680b096 # legacy NT limited logical publication
+src/i2c/i2chidnt/i2chid.h src/nt/src/i2chid.h 68ad17c9c17b4f335399a011fb834fdc8c416a3c7d355c6b6f6773f6bfd8afe0 # record 0004 I2C split
+src/i2c/i2chidnt/i2cctrl.h src/nt/src/i2cctrl.h 46ab2ef6565eaa749dea367e384f904389caf341857d3666ee07e9b1ed87f172 # record 0004 I2C split
+src/i2c/i2chidnt/i2cbus.h src/nt/src/i2cbus.h 118b6a88a0a70050a5dc504b7e57ee2b97814496bf1da7258fb57573ab5d55f6 # record 0004 I2C split
+src/i2c/i2chidnt/gpio.c src/nt/src/gpio.c 8259f24e33b0e77aa172c6be251bed1e8287f3bc9fe2027750cd5513ac4f00dc # differs from WINUSB 1.4: GPIO ownership, checked pad strides and NT arbiter claims before mapping
+src/i2c/i2chidnt/gpio.h src/nt/src/gpio.h c6fa85c1118a6d0f1261443e9d3d4e0f045a9e3b914436800328961e17e7893b # differs from WINUSB 1.4: declare the default GPIO memory policy and NT claim callback
+src/i2c/i2chidnt/gpiotab.h src/nt/src/gpiotab.h 4dd19c9c789ef76bb18bf032c0fed8f4bf0ef2b27fd20ab67fe79c786c7ba423
+src/i2c/i2chidnt/lpssids.h src/nt/src/lpssids.h 0ed1d2e4817776ebc847e652ed95240c1a8ddc5ac56684191f0ec4b1f8a4ce1a # adapted for I2C and HID WDM
+
+# host tests (staged under src/nt/test/host)
+src/i2c/i2chidnt/test/tamlreal.c src/nt/test/host/tamlreal.c 7c6a7811e333050ebacb4d177e927834f3c8793d6430aac448830987b8ab287d # new: AML interpreter on tables in the shape of notebook firmware
+src/i2c/i2chidnt/test/i2creal.inc src/nt/test/host/i2creal.inc 993313cfa3808c0ea7d528e75e8ba342628c05282df9de16a83057b36842c096 # new: the tables of tamlreal, compiled from i2crdsdt.asl and i2creal.asl
+src/i2c/i2chidnt/test/taml.c src/nt/test/host/taml.c 79e94f6a16b88f2a85347e96b53070e4d3b19e0b7771f0187ba25cb9f8b2186b # differs from WINUSB 1.4: value copy, resource source, address spaces, field and GPIO ownership checks
+src/i2c/i2chidnt/test/ti2cbus.c src/nt/test/host/ti2cbus.c b5367fbf3f640b840f034a80923a9e48225ba33aa14bd36076d98c28096a7b9f # controller bus fixture
+src/i2c/i2chidnt/test/ti2cown.c src/nt/test/host/ti2cown.c 4cb36b7df2dede78a799b72a3e4759aa00bd929479ffbc14ba59aab20aa46539 # controller bus fixture
+src/common/winusbnt/pcibar.h src/nt/src/pcibar.h 26d267581c65e1e5602e01445bab639dd6bfd21087df4e8187dbb781aaf1132e # helper for PCI resume
+src/host/nt/platsmb.h src/nt/src/platsmb.h ea5e9fc9912d73747ab2a2dd58d8bc9394a8731632e251bc27e383e02db4b81b # new: SMBus claim initialization
+src/host/nt/img_rel.c src/nt/src/img_rel.c a46bdfbd657c984c2255df8706f115f9b861956a0578ef5363f573c9f9308d38 # new: opt-in global PCI relocation image
+src/host/nt/platclaim.c src/nt/src/platclaim.c 8b55b8627d2c8b1e9ec324e5c56d6f88a382e12ad8b2a08371051d4c4ae9ef6b # new: shared PCI BAR and GPIO resource claims
+src/host/nt/platclaim.h src/nt/src/platclaim.h 786859090fef4d2acd2241f1a55fcb57626ce11440014caf7f2647fb055977d1 # new: shared claim interface
+src/host/nt/smbowner.h src/nt/src/smbowner.h 88cfa176f62672de33d2a086b781c907d95e563fec59b5bb7846308155f1c7ed # shared NT SMBus owner helpers
+src/host/nt/test/tbootimg.c src/nt/test/host/tbootimg.c de59744f5d2594308bf711e750e9f35e389bc9644f9634e0593c388181c3717f # new: relocation boot image fixture
+
+# WDM host and fixture
+src/host/nt/wdm/wdm.h src/nt/src/wdm/wdm.h d6c22a92006dce97a042ecd2684cfb997e563086d2626167f7446bc7e810c24d # reduced to platform roles and per-device state
+src/host/nt/wdm/wdmmain.c src/nt/src/wdm/wdmmain.c 1cd8bd19547b5f6125c0877b6bc856f72ec51a6f1bb6d290707d8cb09f0cd40f # reduced to common platform PnP and power
+src/host/nt/wdm/wdmbus.c src/nt/src/wdm/wdmbus.c 4d2610ed75677bc0f131dda305343b6aea8424f01ecf3cf8f6102319237bc1d0 # reduced to per-parent platform children
+src/host/nt/wdm/wdmids.c src/nt/src/wdm/wdmids.c c0c3c309daed2030ef5c5ab53fea0c618fbca66cf02634152756a06b2aaacb84 # new: INF ID matching and inventory
+src/host/nt/test/trefdriver.c src/nt/test/host/trefdriver.c 73d1eb51835f93278fd3b7381081cfa63687073206052142b0ce376c9c3d3e39 # new: driver lookup status classification and the paced SMBus clock
+src/host/nt/test/twdm.c src/nt/test/host/twdm.c 9a6b0e4be1b08eba3fe7ec87cfc7b84a1b65c17602af73560e3fda6118ca584f # new: fake PnP manager and WDM lifecycle
+src/smbus/smbtpnt/smbpci.h src/nt/src/smbpci.h b4d317e5514fef10af7b0fc2c2eb75e7412040e3c29b2a334f8a5fb570d39ff9 # SMBus PCI IDs retained for source bindings
+src/i2c/i2chidnt/dwi2cids.h src/nt/src/dwi2cids.h 073d23a63e9febde5b5bbb39427019b6d3b0c9a5ebbbd155b13f335b50f149e5 # DesignWare controller IDs
+src/host/nt/wdm/wdmi2c.c src/nt/src/wdm/wdmi2c.c af187796ae7da1f50c947526aabef28f0b964f466eb6091d532cb51929c85963 # DesignWare controller and WDM child interface
+src/host/nt/wdm/wdmi2c.h src/nt/src/wdm/wdmi2c.h e8a48183d09f4315925b5d15939fd135d299f60c412ed3cc74f9b6fab1c0523d # DesignWare WDM child-interface declarations
+src/host/nt/test/twdmi2c.inc src/nt/test/host/twdmi2c.inc d8d51605cf09678182a71c28566eb47a75efbddde9841b09a85cecb6398e3e4f # public I2C client fixtures
+src/host/nt/i2cif_query.h src/nt/src/i2cif_query.h 63224fffbce25adf1061e5618f804386e7b993203b7884c928bbf720e88c3c12 # legacy NT limited logical publication
+
+# Shared I2C result mapping fixture
+src/common/i2c/i2c_result.h src/nt/src/i2c_result.h 487a0b8117844729de65cb945a79bb0059b58b58805a1a94010313b74955a627 # record 0009 result mapping
+src/common/i2c/i2c_result.c src/nt/src/i2c_result.c 8ffe1c03830c17222be403d81f7aa65c2ef01b4adf6351f922eb37968c2d29aa # record 0009 result mapping
+src/common/i2c/test/ti2cmap.c src/nt/test/host/ti2cmap.c 7a901e8476f65b2396440f9b6d6fae7b90ccdb4f024a26e2b605a6688d3a1a11 # record 0009 result mapping
+src/host/nt/test/tlogical.inc src/nt/test/host/tlogical.inc c938f667906248497f127ae97962a8e3d8745b86fe4585116e2aff941deef3b8 # legacy NT logical provider fixture
+src/i2c/i2chidnt/test/i2c_test_client.c src/nt/test/host/i2c_test_client.c d4a248a087d7b925791058a8fae68d09a98e428d0336ff0edfa2026a8fba26c2 # controller bus fixture
+src/i2c/i2chidnt/test/i2c_test_hw.inc src/nt/test/host/i2c_test_hw.inc 51c9671dd5f39de3e04b56704304499dfab58ecbe17403f7921cf5a2a5932a7e # controller bus fixture
+src/i2c/i2chidnt/test/i2c_test_power.c src/nt/test/host/i2c_test_power.c ed2f4dec6e6ca6a0b60f1a71ce3c5672623ec9bde770c5beb6da77c1b5a3fc17 # controller bus fixture
+src/i2c/i2chidnt/test/i2c_test_start.c src/nt/test/host/i2c_test_start.c f5df7a92e41a6cd30650929d559d8e9faf706eeaffaa2f7633809456a96bd50c # controller bus fixture

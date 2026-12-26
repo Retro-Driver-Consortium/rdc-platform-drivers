@@ -1,0 +1,80 @@
+#pragma pack(push, 1)
+#include "i2c/9x/i2cif.h"
+struct pack_probe { char pad; int value; };
+#pragma pack(pop)
+
+#include "i2c_layout.h"
+CHECK(i2c_if_version, I2C_IF_VERSION == 1);
+CHECK(i2c_if_not_ready, I2C_IF_NOT_READY == -2);
+CHECK(i2c_xfer_busy, I2C_XFER_BUSY == -3);
+CHECK(i2c_xfer_timeout_ms, I2C_XFER_TIMEOUT_MS == 20);
+CHECK(i2c_if_drain_ms, I2C_IF_DRAIN_MS == 85);
+CHECK(i2c_own_none, I2C_OWN_NONE == 0x10000UL);
+CHECK(i2c_own_unknown, I2C_OWN_UNKNOWN == 0x10001UL);
+CHECK(i2c_own_all, I2C_OWN_ALL == 0x10002UL);
+CHECK(i2c_if_image, I2C_IF_IMAGE == 0x10002UL);
+CHECK(plat_i2c_flat_acquire_version, PLAT_I2C_FLAT_ACQUIRE_VERSION == 1);
+
+CHECK(pack_restored, offsetof(struct pack_probe, value) == 1);
+typedef struct i2c_client i2c_client;
+RECORD(i2c_client, i2c_client, 20, 4);
+FIELD(i2c_client, attach, 0);
+FIELD(i2c_client, detach, 4);
+FIELD(i2c_client, suspend, 8);
+FIELD(i2c_client, resume, 12);
+FIELD(i2c_client, shutdown, 16);
+typedef struct i2c_inventory_entry i2c_inventory_entry;
+RECORD(i2c_inventory_entry, i2c_inventory_entry, 248, 4);
+FIELD(i2c_inventory_entry, device, 0);
+FIELD(i2c_inventory_entry, owner, 240);
+FIELD(i2c_inventory_entry, probed, 244);
+RECORD(i2c_handle, i2c_handle, 4, 4);
+typedef struct i2c_bus_if i2c_bus_if;
+RECORD(i2c_bus_if, i2c_bus_if, 44, 4);
+FIELD(i2c_bus_if, size, 0);
+FIELD(i2c_bus_if, version, 4);
+FIELD(i2c_bus_if, addref, 8);
+FIELD(i2c_bus_if, release, 12);
+FIELD(i2c_bus_if, inventory, 16);
+FIELD(i2c_bus_if, open_bus, 20);
+FIELD(i2c_bus_if, xfer, 24);
+FIELD(i2c_bus_if, gpio_get, 28);
+FIELD(i2c_bus_if, gpio_set, 32);
+FIELD(i2c_bus_if, register_client, 36);
+FIELD(i2c_bus_if, unregister_client, 40);
+typedef struct i2c_bus_if_v2 i2c_bus_if_v2;
+RECORD(i2c_bus_if_v2, i2c_bus_if_v2, 84, 4);
+FIELD(i2c_bus_if_v2, v1, 0);
+FIELD(i2c_bus_if_v2, target_inventory, 44);
+FIELD(i2c_bus_if_v2, target_open, 48);
+FIELD(i2c_bus_if_v2, target_close, 52);
+FIELD(i2c_bus_if_v2, target_xfer, 56);
+FIELD(i2c_bus_if_v2, target_gpio, 60);
+FIELD(i2c_bus_if_v2, target_evaluate, 64);
+FIELD(i2c_bus_if_v2, target_poll, 68);
+FIELD(i2c_bus_if_v2, target_state, 72);
+FIELD(i2c_bus_if_v2, target_attached, 76);
+FIELD(i2c_bus_if_v2, logical_acquire, 80);
+RECORD(PLAT_I2C_FLAT_ACQUIRE_REPLY, PLAT_I2C_FLAT_ACQUIRE_REPLY, 16, 4);
+FIELD(PLAT_I2C_FLAT_ACQUIRE_REPLY, Size, 0);
+FIELD(PLAT_I2C_FLAT_ACQUIRE_REPLY, Version, 4);
+FIELD(PLAT_I2C_FLAT_ACQUIRE_REPLY, Bus, 8);
+FIELD(PLAT_I2C_FLAT_ACQUIRE_REPLY, Drop, 12);
+
+typedef struct i2c_bus_if_v3 i2c_bus_if_v3;
+RECORD(i2c_bus_if_v3, i2c_bus_if_v3, 92, 4);
+FIELD(i2c_bus_if_v3, v2, 0);
+FIELD(i2c_bus_if_v3, acpi_identity, 84);
+FIELD(i2c_bus_if_v3, acpi_input_nodes, 88);
+RECORD(PLAT_ACPI_IDENT, PLAT_ACPI_IDENT, 328, 4);
+FIELD(PLAT_ACPI_IDENT, Size, 0);
+FIELD(PLAT_ACPI_IDENT, Version, 4);
+FIELD(PLAT_ACPI_IDENT, Kind, 8);
+FIELD(PLAT_ACPI_IDENT, Flags, 12);
+FIELD(PLAT_ACPI_IDENT, Sta, 16);
+FIELD(PLAT_ACPI_IDENT, CidCount, 20);
+FIELD(PLAT_ACPI_IDENT, Hid, 24);
+FIELD(PLAT_ACPI_IDENT, Cid, 33);
+FIELD(PLAT_ACPI_IDENT, Path, 69);
+FIELD(PLAT_ACPI_IDENT, ControllerPath, 198);
+RECORD(PLAT_ACPI_NODE, PLAT_ACPI_NODE, 328, 4);
