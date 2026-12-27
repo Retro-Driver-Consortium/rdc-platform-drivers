@@ -54,8 +54,6 @@ This project is developed with substantial help from AI coding agents. Its devel
 - **Yeo Kheng Meng**, co-developer. [@yeokm1](https://github.com/yeokm1)
 - **Atakan Gesmeli**, co-developer. [@ages2001](https://github.com/ages2001)
 
-The code started from [WINUSB](https://github.com/ages2001/WINUSB) 1.4.
-
 ## Licence
 
 GNU General Public License version 2. [LICENSE](LICENSE). [NOTICE.md](NOTICE.md) lists the files that come from other sources, such as Linux.
