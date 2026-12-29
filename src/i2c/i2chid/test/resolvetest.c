@@ -10,7 +10,7 @@ volatile int i2c_busy;
 static struct pcidev config[5];
 static int nconfig, scan_full, maps, writes, bad_component;
 static u32 registers[0x1000 / 4], intel_registers[0x1000 / 4], psat_reg = 3;
-static int psat_maps, legacy_open;
+static int psat_maps, legacy_open, bar_calls, bar_refuse, enables;
 static u32 comp_version = 0x3131332A;            /* IC_COMP_VERSION the stub controller reports */
 
 static void *plat_mmio(u32 phys, u32 len)
@@ -52,14 +52,27 @@ plat_u16 PLAT_CALL pci_rd16(int bus, int dev, int fn, int off)
 static void pci_wr16(int bus, int dev, int fn, int off, u16 v)
 { (void)bus; (void)dev; (void)fn; (void)off; (void)v; writes++; }
 void PLAT_CALL pci_enable(struct pcidev *p, int mem, int io, int master)
-{ (void)p; (void)mem; (void)io; (void)master; writes++; }
+{ (void)p; (void)mem; (void)io; (void)master; writes++; enables++; }
 static void pci_intx(struct pcidev *p, int on) { (void)p; (void)on; writes++; }
 static int pci_find_cap(struct pcidev *p, u8 id) { (void)p; (void)id; return 0; }
+static u32 bar_moves_to;                        /* a BAR above 4 GB is moved here */
 static u32 pci_bar_mem(struct pcidev *p, int bar, u32 *size)
 {
     (void)size;
     CHECK(legacy_open, "owner mode used the relocating BAR helper");
-    return legacy_open ? p->bar[bar] : 0;
+    bar_calls++;
+    if (bar_refuse) return 0;
+    if (legacy_open && (p->bar[bar] & 6) == 4 && p->bar[bar + 1]) {
+        int i;
+        p->bar[bar] = bar_moves_to | (p->bar[bar] & 15UL);
+        p->bar[bar + 1] = 0;
+        for (i = 0; i < nconfig; i++)
+            if (config[i].bus == p->bus && config[i].dev == p->dev && config[i].fn == p->fn) {
+                config[i].bar[bar] = p->bar[bar];
+                config[i].bar[bar + 1] = 0;
+            }
+    }
+    return legacy_open ? p->bar[bar] & ~15UL : 0;
 }
 
 #include "../../../core/acpi.c"
@@ -240,7 +253,16 @@ static void write_register(u8 *reg, u32 value)
 #define irq_save transfer_irq_save
 #define irq_restore transfer_irq_restore
 #define plat_ms transfer_ms
+#ifndef OPT2_NORELOC
+#define OPT2_NORELOC 0x0040                      /* winapi.h */
+#endif
+static int said;
+static char said_line[160];
+#pragma push_macro("kprintf")
+#undef kprintf
+#define kprintf(...) (sprintf(said_line, __VA_ARGS__), printf("%s", said_line), said += 1)
 #include "../../../core/dwi2c.c"
+#pragma pop_macro("kprintf")
 #undef plat_ms
 
 /* Use the shipped provider with an ACK-only catalog and no GPIO resources. */
@@ -1265,6 +1287,7 @@ static void check_legacy_reopen(struct pcidev pci)
 {
     struct i2cbus *first, *firmware;
     int i, before = maps, before_psat = psat_maps;
+    u32 start = config[1].bar[0];
 
     first = i2c_bus_pci(&pci);
     CHECK(first && maps == before + 1, "first legacy PCI open maps the BAR");
@@ -1285,7 +1308,7 @@ static void check_legacy_reopen(struct pcidev pci)
     before = maps;
     for (i = 0; i < 4; i++) {
         i2c_bus_off_one(0xA9, 0);
-        pci.bar[0] += 0x4000;
+        config[1].bar[0] = pci.bar[0] += 0x4000;   /* moved in the hardware */
         CHECK(i2c_bus_pci(&pci) == first && maps == before + i + 1,
               "a moved legacy BAR maps once in the same slot");
         i2c_bus_off_one(0xA9, 0);
@@ -1293,10 +1316,11 @@ static void check_legacy_reopen(struct pcidev pci)
               "the moved legacy BAR is reused on the next reopen");
     }
     i2c_bus_off_one(0xA9, 0);
-    pci.bar[0] += 0x4000;
+    config[1].bar[0] = pci.bar[0] += 0x4000;   /* moved in the hardware */
     CHECK(!i2c_bus_pci(&pci) && maps == before + 4,
           "a fifth legacy BAR remap is refused without mapping");
     i2c_bus_off(0);
+    config[1].bar[0] = start;
 }
 
 int main(void)
@@ -1310,8 +1334,11 @@ int main(void)
     struct i2cbus *first;
     u32 psat;
     int i, n, m, before;
+    /* the cases run as the DOS core starts, where a BAR may be sized, moved and followed;
+       the ones for afterwards say so */
     FILE *f = fopen("owners.aml", "rb");
     if (!f) return 1;
+    i2c_may_move = 1;
     acpi_aml_tab[0] = aml;
     acpi_aml_len[0] = (u32)fread(aml, 1, sizeof(aml), f);
     fclose(f);
@@ -1583,6 +1610,98 @@ int main(void)
               "reopening the legacy bus restores transfers");
     }
     i2c_bus_off(0);
+    {
+        u32 bar0 = config[0].bar[0], bar1 = config[0].bar[1];
+        int w, m;
+        nleft = 0;
+        i2c_may_move = 1;
+        CHECK(i2c_bus_pci(&config[0]), "the DOS start opens 00:15.0");
+        i2c_bus_off(0);
+        i2c_may_move = 0;                       /* the start is over */
+        config[0].bar[0] = bar0 + 0x10000;
+        w = writes; m = maps;
+        bar_calls = said = enables = 0;
+        CHECK(!i2c_bus_pci(&config[0]) && !bar_calls && writes == w && maps == m && said == 1 &&
+              !strcmp(said_line,
+              "i2c: 00:15.0: registers moved since the start, controller left alone\n"),
+              "a BAR that is not where it was: nothing is written, the controller is left alone");
+        config[0].bar[0] = bar0;
+        said = 0;
+        CHECK(i2c_bus_pci(&config[0]) && !said, "the BAR back where it was: the controller opens");
+        i2c_bus_off(0);
+
+        {
+            struct pcidev stale = config[0];    /* the caller's copy from the start */
+            config[0].bar[0] = bar0 + 0x10000;
+            w = writes; m = maps;
+            said = enables = 0;
+            CHECK(!i2c_bus_pci(&stale) && writes == w && maps == m && !enables && said == 1 &&
+                  !strcmp(said_line,
+                  "i2c: 00:15.0: registers moved since the start, controller left alone\n"),
+                  "a move that the caller's copy does not show is seen: nothing is written");
+            config[0].bar[0] = bar0;
+        }
+
+        nleft = 0;                              /* a controller not started before */
+        config[0].bar[0] = bar0 | 4;            /* a 64-bit window above 4 GB */
+        config[0].bar[1] = 1;
+        cb->opts2 = OPT2_NORELOC;
+        i2c_may_move = 1;                       /* the DOS start: only the switch holds it */
+        w = writes; m = maps;
+        bar_calls = said = 0;
+        CHECK(!i2c_bus_pci(&config[0]) && !bar_calls && writes == w && maps == m && said == 1 &&
+              !strcmp(said_line,
+              "i2c: 00:15.0: registers above 4 GB, controller left alone\n"),
+              "/NORELOC: nothing is written, the controller is left alone and named");
+        cb->opts2 = 0;
+        i2c_may_move = 0;
+        said = 0;
+        CHECK(!i2c_bus_pci(&config[0]) && !bar_calls && writes == w && maps == m && said == 1,
+              "after the start, and in PLAT.386, a window above 4 GB is not moved");
+        config[0].bar[0] = bar0;                /* later put below 4 GB by someone else */
+        config[0].bar[1] = 0;
+        said = enables = 0;
+        CHECK(!i2c_bus_pci(&config[0]) && !bar_calls && writes == w && maps == m && !enables &&
+              said == 1 && !strcmp(said_line,
+              "i2c: 00:15.0: registers moved since the start, controller left alone\n"),
+              "a controller left alone at the start is not taken at another address later");
+        nleft = 0;
+        config[0].bar[0] = bar0 | 4;
+        config[0].bar[1] = 1;
+        i2c_may_move = 1;
+        bar_refuse = 1;
+        said = enables = 0;
+        CHECK(!i2c_bus_pci(&config[0]) && bar_calls == 1 && !enables && maps == m && said == 1,
+              "a window that cannot be moved: I2C startup stops after the helper reports failure");
+        bar_refuse = 0;
+        bar_moves_to = bar0 & ~15UL;
+        said = 0;
+        CHECK(i2c_bus_pci(&config[0]) && bar_calls == 2 && !said && !config[0].bar[1],
+              "while the DOS core starts, the window is moved below 4 GB and opens");
+        i2c_bus_off(0);
+        i2c_may_move = 0;
+        CHECK(i2c_bus_pci(&config[0]) && !said, "where the start's move put it, it opens again");
+        i2c_bus_off(0);
+        for (nleft = 0; nleft < MAXBUS; nleft++) left[nleft].bdf = (u16)(0x1000 + nleft);
+        config[0].bar[0] = bar0;
+        config[0].bar[1] = 0;
+        w = writes; m = maps;
+        said = enables = bar_calls = 0;
+        CHECK(!i2c_bus_pci(&config[0]) && !bar_calls && writes == w && maps == m && !enables &&
+              said == 1 && !strcmp(said_line,
+              "i2c: 00:15.0: no room to note its registers, controller left alone\n"),
+              "a ninth function: what cannot be noted is left alone after the start");
+        i2c_may_move = 1;
+        said = 0;
+        CHECK(i2c_bus_pci(&config[0]) && !said, "during the start it opens");
+        i2c_bus_off(0);
+        i2c_may_move = 0;
+        nleft = 0;
+        config[0].bar[1] = bar1;
+        CHECK(i2c_bus_pci(&config[0]) && !said, "a window below 4 GB opens as before");
+        i2c_bus_off(0);
+    }
+    i2c_may_move = 1;                           /* a moved BAR is followed during the start */
     check_legacy_reopen(config[1]);
     check_transfer_trace();
     check_deciding_transfer_trace();

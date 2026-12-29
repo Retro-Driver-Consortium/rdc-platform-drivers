@@ -73,6 +73,56 @@ struct i2cbus {
 static struct i2cbus buses[MAXBUS];
 static struct i2cbus owned[MAXBUS];
 static int owner_mode;
+#ifndef WIN9X
+/* 1 while the DOS core starts, before DOS drivers and programs run: only then may a BAR be
+   sized and moved (corent.c). PLAT.386 and the return from Windows never set it. */
+int i2c_may_move;
+/* the BAR each controller was last started with: after the DOS start it is used again only
+   while it stands there */
+static struct { u16 bdf; u32 lo, hi; } left[MAXBUS];
+static int nleft;
+
+/* the physical address of p's registers in DOS and Windows 3.x, 0 when the controller is
+   left alone, which is logged */
+static u32 dos_window(struct pcidev *p)
+{
+    u16 bdf = (u16)PCI_BDF(p);
+    u32 phys, hi;
+    int i;
+    /* the caller's copy may date from the start: read the function again, before the
+       compare and before any write to it */
+    if (pci_fill(p, p->bus, p->dev, p->fn)) return 0;
+    hi = (p->bar[0] & 7) == 4 ? p->bar[1] : 0;
+    for (i = 0; i < nleft && left[i].bdf != bdf; i++) ;
+    if (!i2c_may_move && i < nleft && (left[i].lo != p->bar[0] || left[i].hi != hi)) {
+        kprintf("i2c: %02x:%02x.%u: registers moved since the start, controller left alone\n",
+                p->bus, p->dev, p->fn);
+        return 0;
+    }
+    /* with the list full this one could not be noted: after the start it is not used */
+    if (!i2c_may_move && i == MAXBUS) {
+        kprintf("i2c: %02x:%02x.%u: no room to note its registers, controller left alone\n",
+                p->bus, p->dev, p->fn);
+        return 0;
+    }
+    if (hi) {
+        phys = i2c_may_move && !(cb->opts2 & OPT2_NORELOC) ? pci_bar_mem(p, 0, NULL) : 0;
+        if (!phys)
+            kprintf("i2c: %02x:%02x.%u: registers above 4 GB, controller left alone\n",
+                    p->bus, p->dev, p->fn);
+    } else {
+        phys = pci_bar_mem(p, 0, NULL);
+    }
+    /* at the start also a controller left alone is noted, so that a later move shows */
+    if ((phys || i2c_may_move) && i < MAXBUS) {
+        left[i].bdf = bdf;
+        left[i].lo = p->bar[0];             /* where a move has put it */
+        left[i].hi = (p->bar[0] & 7) == 4 ? p->bar[1] : 0;
+        if (i == nleft) nleft++;
+    }
+    return phys;
+}
+#endif
 static struct pcidev inventory[256];
 static int ninventory = -1;
 static u16 fmcn[3], sscn[3];
@@ -279,7 +329,11 @@ static int bus_start(struct pcidev *p, struct i2cbus *c)
     u32 phys;
     int pm;
     if (p->vendor != 0x8086) return -1;
+#ifndef WIN9X
+    phys = owner_mode ? c->phys : dos_window(p);
+#else
     phys = owner_mode ? c->phys : pci_bar_mem(p, 0, NULL);
+#endif
     if (!phys) return -1;
     pci_enable(p, 1, 0, 1);
     pci_intx(p, 0);

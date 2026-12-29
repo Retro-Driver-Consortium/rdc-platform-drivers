@@ -23,7 +23,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-VECTORS = ("08", "13", "28", "2f")
+VECTORS = ("08", "13", "28", "2f", "19")
 REMOVED = re.compile(r"\b(?:int|old)(?:09|15|74)\b")
 
 

@@ -125,13 +125,47 @@ def check_peer(lines, labels):
             "AL=0Bh differs from the pinned handler")
 
 
-def check_winusb(lines):
-    require([
-        "cmp bx, winusb_mx_bx",
-        "jne .nowinusb",
-        "or dword [cb+cb_opts], opt_noi2c",
-        "or word [cb+cb_opts2], opt2_notp | opt2_nops2 | opt2_nosmb",
-    ] == lines[:4], "WINUSB.SYS check must publish the coexistence bits")
+WINUSB_LISTING = [
+    "push ds",
+    "push es",
+    "mov ah, winusb_mplex",
+    "xor al, al",
+    "xor bx, bx",
+    "xor cx, cx",
+    "xor di, di",
+    "mov es, di",
+    "int 2fh",
+    "mov si, es",
+    "pop es",
+    "pop ds",
+    "cmp al, 0ffh",
+    "jne .nowinusb",
+    "cmp bx, winusb_mx_bx",
+    "jne .nowinusb",
+    "cmp cx, rdcu_wapi_cx",
+    "je .nowinusb",
+    "push es",
+    "mov es, si",
+    "cmp di, 0fffeh - cb_drvseg",
+    "ja .theirs",
+    "cmp dword [es:di], 42433357h",
+    "jne .theirs",
+    "mov es, [es:di+cb_drvseg]",
+    "cmp dword [es:rdcu_hdr_name], rdcu_name_lo",
+    "jne .theirs",
+    "cmp word [es:rdcu_hdr_name+4], rdcu_name_hi",
+    "pop es",
+    "je .nowinusb",
+    "or dword [cb+cb_opts], opt_noi2c",
+    "or word [cb+cb_opts2], opt2_notp | opt2_nops2 | opt2_nosmb",
+]
+
+
+def check_winusb(lines, theirs):
+    require(WINUSB_LISTING == lines[:len(WINUSB_LISTING)],
+            "WINUSB.SYS check must publish the coexistence bits")
+    require(theirs == WINUSB_LISTING.index("cmp word [es:rdcu_hdr_name+4], rdcu_name_hi") + 1,
+            "WINUSB.SYS check must leave its stack level")
 
 
 @dataclass(frozen=True)
@@ -213,9 +247,9 @@ def source_checks(source):
     check_layout(clean)
     listing, labels = asm_listing(source)
     lines = [line for _, _, _, line in listing]
-    winusb = lines.index("cmp bx, winusb_mx_bx", labels["do_init"],
-                         labels["do_init.nowinusb"])
-    check_winusb(lines[winusb:labels["do_init.nowinusb"]])
+    winusb = lines.index("mov ah, winusb_mplex", labels["do_init"],
+                         labels["do_init.nowinusb"]) - 2
+    check_winusb(lines[winusb:labels["do_init.nowinusb"]], labels["do_init.theirs"] - winusb)
     start = labels["int2f"]
     winstart = labels["int2f.winstart"]
     require(not any(re.match(r"^\[?\s*bits\b", asm) for asm in lines[start:winstart]),
@@ -284,10 +318,9 @@ def self_test():
         check_peer([asm for _, _, _, asm in listing], labels)
 
     peer_fixture(PEER_LISTING)
-    winusb = ["cmp bx, winusb_mx_bx", "jne .nowinusb",
-              "or dword [cb+cb_opts], opt_noi2c",
-              "or word [cb+cb_opts2], opt2_notp | opt2_nops2 | opt2_nosmb"]
-    check_winusb(winusb)
+    winusb = WINUSB_LISTING
+    theirs = winusb.index("je .nowinusb", winusb.index("push es", 2)) - 1
+    check_winusb(winusb, theirs)
     source = SOURCE.read_text(encoding="ascii")
     mode_mutant = source.replace(".nb:    cmp al, 0Bh", "        bits 32\n.nb:    cmp al, 0Bh")
     mode_mutant = mode_mutant.replace(".winstart:", ".winstart: [bits 16]")
@@ -313,7 +346,8 @@ def self_test():
              "AL=0Bh"),
             (peer_fixture, PEER_LISTING.replace("jne .refuse\n.request:",
                                                 "jne .publish\n.request:"), "AL=0Bh"),
-            (check_winusb, winusb[:-1], "coexistence bits"),
+            (lambda at: check_winusb(winusb, at), theirs + 1, "stack level"),
+            (lambda at: check_winusb(winusb, at), theirs - 1, "stack level"),
             # Same prologue, with the BX and CX roles reversed.
             (check_peer_owner_bytes,
              bytes.fromhex("66 51 66 52 66 50 66 0f b7 d1 66 c1 e3 10 66 09 d3"),
@@ -331,6 +365,15 @@ def self_test():
             require(expected in str(error), f"wrong mutation failure: {error}")
         else:
             raise ValueError("control-block mutation escaped")
+    for index in range(len(winusb)):
+        for mutant in (winusb[:index] + winusb[index + 1:],
+                       winusb[:index] + ["nop"] + winusb[index + 1:]):
+            try:
+                check_winusb(mutant, theirs)
+            except ValueError as error:
+                require("coexistence bits" in str(error), f"wrong mutation failure: {error}")
+            else:
+                raise ValueError("WINUSB.SYS check mutation escaped")
     print("DOS control-block mutation tests passed")
 
 

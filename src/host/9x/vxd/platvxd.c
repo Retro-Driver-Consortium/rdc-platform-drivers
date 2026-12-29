@@ -5,6 +5,9 @@
 #include "i2cif_private.h"
 #include "../inc/platid.h"
 #include "hostopt.h"
+#ifndef WIN9X
+#include "tscdiv.h"
+#endif
 #ifdef WIN9X
 #include "pnpint.h"
 #ifdef __WATCOMC__
@@ -18,6 +21,7 @@ extern void core_resume(void);
 
 extern void __cdecl vmm_page_free(u32 handle);
 extern u32 __cdecl vmm_page_alloc(u32 npages, u32 align, u32 maxphys, u32 flags, u32 *phys, u32 *lin);
+u32 __cdecl vmm_page_entry(u32 page, u32 *entry);
 extern u32 __cdecl vmm_map_phys(u32 phys, u32 len);
 extern u32 __cdecl vmm_alloc_v86_cb(void *func, u32 ref);
 #ifdef WIN9X
@@ -144,7 +148,11 @@ static int have_tsc;
 u32 plat_ms(void)
 {
     if (!tsc_per_ms) return vmm_system_time();
+#ifdef WIN9X
     return ms_base + (u32)((cpu_rdtsc64() - tsc_base) / tsc_per_ms);
+#else
+    return ms_base + tsc_ms(cpu_rdtsc64() - tsc_base, tsc_per_ms);
+#endif
 }
 
 void plat_udelay(u32 us)
@@ -629,7 +637,11 @@ static void calibrate_tsc(void)
     c0 = cpu_rdtsc_lo();
     while (vmm_system_time() - t1 < 50) ;
     c1 = cpu_rdtsc_lo();
+#ifdef WIN9X
     tsc_per_us = (c1 - c0) / 50000UL;
+#else
+    tsc_per_us = (c1 - c0 + 49999UL) / 50000UL;     /* upwards: a delay is never short */
+#endif
     if (!tsc_per_us) tsc_per_us = 1;
     ms_base = vmm_system_time();
     tsc_base = cpu_rdtsc64();
@@ -694,6 +706,37 @@ static int mouse_name_is(const char *m, const char *name)
 static int winsys_checked, winsys;
 static int winmouse_checked, winmouse_present;
 
+/* len bytes at an address a program answered with, or NULL. Up to the segment's end every
+   address lies below 1 MB or in the HMA. A page that is not present here is not read, as the
+   read could fault. That can be a DOS driver's own page only where it holds instance data of
+   DOS as well and another virtual machine had it last. */
+static const void *answered_mem(u32 segoff, u32 len)
+{
+    u32 lin = (u32)plat_rm(segoff), page, entry;
+    if ((segoff & 0xFFFF) + len > 0x10000UL) return NULL;
+    for (page = lin >> 12; page <= (lin + len - 1) >> 12; page++) {
+        entry = 0;
+        if (!vmm_page_entry(page, &entry) || !(entry & 1)) return NULL;
+    }
+    return (const void *)lin;
+}
+
+/* RDCUDOS.SYS and RDCUWAPI.COM of rdc-usb-dos give WINUSB.SYS's answer for programs written
+   for it, and own none of the parts above. RDCUWAPI.COM says so in CX. RDCUDOS.SYS is known
+   by the device name in the segment its block names. c holds the answer to INT 2Fh D400h.
+   An answer that cannot be read counts as WINUSB.SYS's. */
+static int answer_is_rdcusb(const struct crs *c)
+{
+    const struct wincb *b;
+    const unsigned char *n;
+    if ((c->ecx & 0xFFFF) == RDCU_WAPI_CX) return 1;
+    if (!c->es) return 0;
+    b = answered_mem(((u32)c->es << 16) | (c->edi & 0xFFFF), 36);   /* up to drvseg */
+    if (!b || b->magic != WIN_MAGIC) return 0;
+    n = answered_mem(((u32)b->drvseg << 16) | RDCU_HDR_NAME, 6);
+    return n && *(const u32 *)n == RDCU_NAME_LO && *(const u16 *)(n + 4) == RDCU_NAME_HI;
+}
+
 static int coexist_check(struct crs *c, int allow_file)
 {
     int winusb = 0, winmouse;
@@ -705,8 +748,11 @@ static int coexist_check(struct crs *c, int allow_file)
         c->eax = (WINUSB_MPLEX << 8) | 0x00;
         c->ebx = 0;
         c->ecx = 0;
+        c->es = 0;                      /* for an answer without ES:DI */
+        c->edi = 0;
         vmm_exec_int(0x2F, c);
         winsys = (c->eax & 0xFF) == 0xFF && (c->ebx & 0xFFFF) == WINUSB_MX_BX;
+        if (winsys && answer_is_rdcusb(c)) winsys = 0;
         vmm_end_nest(c);
         vmm_restore_client(sv, c);
         winsys_checked = 1;
@@ -754,6 +800,7 @@ static int coexist_check(struct crs *c, int allow_file)
 int vxd_coexist_check(void)
 {
     u32 vm = vmm_sys_vm();
+    cur_high = *(u32 *)(vm + 4);        /* an answer is read through it */
     return coexist_check((struct crs *)*(u32 *)(vm + 8), 0);
 }
 
@@ -1102,7 +1149,11 @@ static void core_start(u32 vm, struct crs *c, int allow_file)
     have_tsc = cpu_has_tsc();
     if (have_tsc && cb->tsc_khz) {
         tsc_per_ms = cb->tsc_khz;
+#ifdef WIN9X
         tsc_per_us = tsc_per_ms / 1000;
+#else
+        tsc_per_us = (tsc_per_ms + 999) / 1000;
+#endif
         if (!tsc_per_us) tsc_per_us = 1;
         ms_base = vmm_system_time();
         tsc_base = cpu_rdtsc64();

@@ -48,10 +48,14 @@ Written new (record 0001, section 3.3):
 | `core/usb.h` | The host's interface to the modules: only WINUSB's `core/usb.h` declarations (HID mouse, gesture engine, ps2io, ps2tp, kbc, smbtp), guard `USB_H`, no USB type |
 | `core/hidmouse.c` | `hid_mouse_new/input/free`: the HID 1.11 report descriptor walk for HID over I2C mice, tablets and touch screens; a device with a digitizer and a mouse collection on distinct report ids is served on whichever it sends |
 | `core/hostopt.c`, `core/hostopt.h` | The shared host option parser |
+| `core/tscdiv.h`, `core/rdcuqdiv.c` | The time stamp counter's 64-bit arithmetic without a compiler helper (`rdcuqdiv.c` is rdc-usb-dos's, `NOTICE.md`): `PLATCORE.BIN` and `PLAT.386` link no library |
 | `build.cmd` | Builds `PLATCORE.BIN`, `PLATDRV.SYS`, `PLAT.386` and `PLAT.VXD` |
-| `test/linkcheck.py` | Rejects USB symbols and retired input symbols in the applicable maps and checks that VxD CONST and CONST2 end at or before _bss_begin |
+| `test/tdiv64.c` | `core/tscdiv.h` against the compiler's 64-bit arithmetic |
+| `test/linkcheck.py` | Rejects a library module in the `PLATCORE.BIN` and `PLAT.386` maps, USB symbols and retired input symbols in the applicable maps and checks that VxD CONST and CONST2 end at or before _bss_begin |
 | `test/t_host.c`, `test/test.cmd` | The host unit tests |
-| `test/isrchain.py` | Checks that PLATDRV.SYS hooks only INT 08h, 13h, 28h and 2Fh |
+| `test/isrchain.py` | Checks that PLATDRV.SYS hooks only INT 08h, 13h, 28h, 2Fh and 19h |
+| `test/rstunhook.py`, `test/rm386.py` | The driver at INT 19h, run on an interpreter of the 386's real mode (`rm386.py` is rdc-usb-dos's, `NOTICE.md`): the poll and the core stopped, every pointer to its handlers put back; altered copies must fail |
+| `test/initfits.py` | The driver loaded high into a block smaller than its file: refused with one line, FreeDOS's memory chain left whole; altered copies must fail |
 | `test/tvxdlife.c`, `test/tvxdstub.h` | VxD lifecycle, bus services and I2C owners with mocked VMM services, plus 9x Configuration Manager startup and legacy backup restore |
 | `test/contract.c`, `test/hdrcheck.py` | The header contract (record 0001, section 9) |
 
@@ -68,6 +72,11 @@ carry set.
 
 RDCHID.386 from rdc-winhid supplies enhanced-mode input. Use RDCMOU.DRV
 for its pointer route.
+
+Two things differ from the pair this repository shipped before: `PLAT.386` links no
+library, and it never sizes or moves a BAR. A controller whose window is above
+4 GB, or not where it was, is left alone and logged. The DOS core sizes and
+moves BARs only while it starts.
 
 ## Windows 95, 98 and ME
 
@@ -104,6 +113,9 @@ bound when the host checks for overlap without programming the BARs.
 The host caches
 eight owner-mode controller mappings and allows four remaps per slot.
 A further window change makes that slot's start fail.
+
+The DOS and Windows 3.x emulator readings of the I2C host are in
+[dos-i2c-readings.md](../../../docs/testing/dos-i2c-readings.md).
 
 ## Licence
 

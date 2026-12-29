@@ -567,6 +567,26 @@ _vmm_page_free:
         pop ebp
         ret
 
+; u32 vmm_page_entry(u32 page, u32 *entry): the page table entry of a linear page; 0 failed
+global _vmm_page_entry
+_vmm_page_entry:
+        push ebp
+        mov ebp, esp
+        push ebx
+        push esi
+        push edi
+        push dword 0            ; flags
+        push dword [ebp+12]
+        push dword 1            ; pages
+        push dword [ebp+8]
+        VMMCALL SVC__CopyPageTable
+        add esp, 16
+        pop edi
+        pop esi
+        pop ebx
+        pop ebp
+        ret
+
 ; u32 vmm_map_phys(u32 phys, u32 len)
 global _vmm_map_phys
 _vmm_map_phys:

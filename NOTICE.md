@@ -23,6 +23,10 @@ https://github.com/ages2001 (WINUSB, and USBNT for its older NT line).
 | `src/i2c/i2chidnt/lpssids.h` | Intel LPSS I2C PCI ids and clocks generated from Linux's `intel-lpss-pci` driver | GPL-2.0 (Linux) |
 | `src/smbus/smbtp/smbtp.c` | Protocols and PCI ids as Linux's `rmi_smbus.c`, `elan_i2c_smbus.c`, `i2c-i801.c` and `i2c-piix4.c` have them, as the files say | GPL-2.0 (Linux, for what follows it) |
 | `src/smbus/smbtpnt/smbpci.h` | PCI IDs retained from the former NT i801 and FCH probe tables for the NT claim layer | GPL-2.0 |
+| `src/host/9x/core/rdcuqdiv.c` | rdc-usb-dos `src/dos/rdcuqdiv.c` (commit 82b14063b, SHA-256 with LF line endings `7da6a6ffa253bf3cc08e8bab35b362ec4853da492a636b00887e7a69feb0cf79`), copied byte for byte, line endings aside; written new there | GPL-2.0 |
+| `src/host/9x/test/rm386.py` | rdc-usb-dos `tests/boot/rm386.py` (commit 59e384247, SHA-256 with LF line endings `31cad18e37fcaa9d8098aeacd3c71df7292efbba9b990bb21293b4ff5566e34c`), copied byte for byte, line endings aside; written new there | GPL-2.0 |
+| `src/host/9x/dos/winstor.asm` (`rst_unhook`), `src/host/9x/test/rstunhook.py` | After rdc-usb-dos `src/dos/rdcures.inc` (`rdcu_rst_unhook`) and `tests/dos-host/rstunhook.py` (commit cdcb12ea3); written new there | GPL-2.0 |
+| `src/host/9x/dos/winstor.asm` (`init_fits`), `src/host/9x/test/initfits.py` | After rdc-usb-dos `src/dos/rdcudos.asm` (`init_fits`) and `tests/dos-host/initfits.py` (commit d40c76d9a); written new there | GPL-2.0 |
 | `src/input/ps2tp/ps2tp.c` | Protocols "after Linux" `synaptics.c`, `elantech.c`, `alps.c`, `psmouse-base.c`, as the files say | GPL-2.0 (Linux, for what follows it) |
 | `src/input/ps2tp/test/qemu/tptest.c`, `tptestw.c` | WINUSB 1.4's test programs; "Copyright (C) 2026 ages2001. GPL-2.0-only." | GPL-2.0-only |
 | `src/input/ps2tp/test/qemu/alpspad.c` | QEMU device uses the ALPS v2 model data and wire rules from Linux `drivers/input/mouse/alps.c` through `alpspad_core.h` | GPL-2.0 (Linux, for what follows it) |

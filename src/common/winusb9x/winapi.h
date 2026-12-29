@@ -139,7 +139,7 @@ struct winfw {
 #define OPT2_DSP        0x0080  /* /DSP      : (WINAUDIO) HD Audio codecs through the Intel DSP (SST/SOF) too */
 #define OPT2_DMIC       0x0100  /* /DMIC     : digital microphones without an NHLT table (IPC3 firmware) */
 #define OPT2_NODSP      0x0200  /* /NODSP    : never start the Intel DSP */
-#define OPT2_NORELOC    0x0040  /* /NORELOC  : no relocation pass at the start; a BAR above 4G is moved when its driver starts */
+#define OPT2_NORELOC    0x0040  /* /NORELOC  : no BAR is moved; DOS and Windows 3.x leave a device above 4G alone */
 #define OPT2_ALL4G      0x0800  /* /ALL4G    : the relocation pass moves every device and bridge window, not only WINDRV's */
 #define OPT2_NOPS2      0x0400  /* /NOPS2    : (WINUSB) leave the PS/2 mouse to Windows / the BIOS in 386 enhanced mode */
 #define OPT2_NOTP       0x1000  /* /NOTP     : (WINUSB) PS/2 touchpads stay in their mouse mode, no SMBus touchpads */
@@ -179,7 +179,7 @@ struct wincb {                   /* 2048 bytes, lives in WINDISK.SYS / WINUSB.SY
     unsigned short ideown[8];   /* 312 IDE channels (command port) owned by the DOS core */
     unsigned short hcbdf[8];    /* 328 USB controllers (bus << 8 | dev << 3 | fn) .. */
     unsigned char  hcirq[8];    /* 344 .. and their IRQs (0xFF none), for the real-mode IRQ code */
-    unsigned long  tsc_khz;     /* 352 TSC frequency measured by the DOS core */
+    unsigned long  tsc_khz;     /* 352 TSC kHz measured by the DOS core, 0 none */
     char           vxdpath[92]; /* 356 .. 448 */
     unsigned char  reserved448[1536]; /* 448 .. 1983, starts with the DOS peer slot */
     unsigned short nvmeown[8];  /* 1984 NVMe controllers (bus<<8|devfn)+1 owned by the DOS core */

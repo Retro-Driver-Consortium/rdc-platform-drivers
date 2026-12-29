@@ -15,6 +15,7 @@ u32 core_flags;
 static int pnp_mode, firmware_i2c_retry, legacy_i2c_retry;
 #ifdef PLAT_DOS_CORE
 static int module_poll_busy, module_resume_pending;
+extern int i2c_may_move;                    /* dwi2c.c */
 #endif
 static u32 firmware_i2c_attempt;
 static struct pcidev pcis[256];
@@ -61,7 +62,13 @@ int core_init(struct core_params *p)
         start_firmware_i2c();
     } else {
         core_flags |= CF_I2C;
+#ifdef PLAT_DOS_CORE
+        i2c_may_move = plat_mode == PM_DOS;     /* this start only: nothing else runs yet */
+#endif
         start_legacy_i2c();
+#ifdef PLAT_DOS_CORE
+        i2c_may_move = 0;
+#endif
     }
     core_flags |= CF_STARTED;
     kprintf(CORENAME " ready\n");
@@ -198,6 +205,11 @@ void core_resume(void)
     ring_resume();
 #endif
     i2cif_pump();
+#ifdef PLAT_DOS_CORE
+    /* Windows or the firmware may have moved a BAR since the start: read them all again.
+       Not in PLAT.386, whose resume runs beside Windows, which owns the PCI devices. */
+    npci = pci_scan(pcis, ARRAY_SIZE(pcis));
+#endif
     if (core_flags & CF_I2C) {
         if (pnp_mode) start_firmware_i2c();
         else start_legacy_i2c();

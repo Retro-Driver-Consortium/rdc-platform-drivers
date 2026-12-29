@@ -35,10 +35,10 @@ src/smbus/smbtp/test/smbtest.c src/tests/host/tp/smbtest.c 29b52578704482e6fa4bc
 src/smbus/smbtp/test/tp.h src/tests/host/tp/tp.h 853d5123c082aa9ada891222aaa2b1fcf102c4eaf7c82a3c898eb733f2fec3b5
 src/input/ps2tp/test/ps2test.c src/tests/host/tp/ps2test.c 0b3386e3b872508f13338db1ae95911984dc13a649ce3a30083ca73232861bea
 src/input/ps2tp/test/tp.h src/tests/host/tp/tp.h 853d5123c082aa9ada891222aaa2b1fcf102c4eaf7c82a3c898eb733f2fec3b5
-src/i2c/i2chid/dwi2c.c src/core/dwi2c.c c559e744d05d25bd30d218ff2b4a4a3978ed84a4af40cc128f1f3502b9287954
+src/i2c/i2chid/dwi2c.c src/core/dwi2c.c cf9ca46328fe266808f37d8d4b291dcd700d8b69ad353105d122b2c54eeb384f
 src/host/9x/core/hidmouse.c src/core/hidmouse.c 4326fe43402f0272bcc2f5980e57bc5abce6402ff6f3983c7ad3e52a02600653
 src/i2c/i2chid/test/ownertest.c src/tests/host/tp/ownertest.c 7aaf2614986a8480f4a54e297a11d91f445ca0ca44208a6aef93a409cb8db911
-src/i2c/i2chid/test/resolvetest.c src/tests/host/tp/resolvetest.c 960c229ad17a6896f096188cc3fd22d55fc03e9d6ec10281cfb921de86ec71e6
+src/i2c/i2chid/test/resolvetest.c src/tests/host/tp/resolvetest.c 8f2524c9a9b82329508318edbe421194019c6dc8a6f91626f802edc02f43159b
 src/i2c/i2chid/i2cif.h src/core/i2cif.h 2c2ce3dd9694f6152cdd6b64f3fb421c646522e2f01b77440c1156744a3d11b9
 src/i2c/i2chid/i2cif.c src/core/i2cif.c b8d3d3504b7f14ce7907be95263f093f52ac733056d59ba10ed0d449fdf56d03
 src/i2c/i2chid/test/i2cif_stub.h src/tests/host/tp/i2cif_stub.h 354a5e75d43b051c6320ab4f97ff12cc6898f55e75f5da659e416f62210c1705

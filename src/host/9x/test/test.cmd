@@ -79,6 +79,12 @@ wcl386 -bt=nt -q -I"%CORE%" -I"%INC%" -I"%COMMON%" -I"%ROOT%\include" -I"%I2C%" 
 popd
 "%OUT%\t_host.exe" || goto fail
 
+rem ---- the DOS core's 64-bit arithmetic against the compiler's ----
+pushd "%OUT%"
+wcl386 -bt=nt -q -wx -we -I"%CORE%" -I"%COMMON%" -I"%ROOT%\include" "%SRC%tdiv64.c" || (popd & goto fail)
+popd
+"%OUT%\tdiv64.exe" || goto fail
+
 rem ---- client-free DOS entry points and resident contracts ----
 if not exist "%OUT%\doscf" mkdir "%OUT%\doscf" || goto fail
 pushd "%OUT%\doscf" || goto fail

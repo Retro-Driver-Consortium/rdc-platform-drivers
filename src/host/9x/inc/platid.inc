@@ -80,4 +80,9 @@ WRE_RESERVED    equ 0Ch
 
 WINUSB_MPLEX    equ 0D4h                ; WINUSB.SYS
 WINUSB_MX_BX    equ 3357h               ; its installation answer in BX
+; RDCUDOS.SYS and RDCUWAPI.COM of rdc-usb-dos give the same answer (platid.h)
+RDCU_WAPI_CX    equ 4157h               ; RDCUWAPI.COM: CX 'WA', where WINUSB.SYS keeps CX
+RDCU_HDR_NAME   equ 0Bh                 ; RDCUDOS.SYS: 'RDCUSB' here in the block's drvseg
+RDCU_NAME_LO    equ 55434452h
+RDCU_NAME_HI    equ 4253h
 WINUSB_VXD_ID   equ 3D34h               ; WINUSB.386, WINUSB.VXD

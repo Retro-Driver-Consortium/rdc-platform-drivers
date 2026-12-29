@@ -9,6 +9,11 @@ reading on an emulator is called that.
   WINUSB 1.4's own records say was tested.
 - [9x-guest-readings.md](9x-guest-readings.md): PLATINST, the first start,
   the mouse and PLATUNIN on Windows 98 SE, Me and 95 in an emulated PC.
+- [dos-i2c-readings.md](dos-i2c-readings.md): the DOS core and `PLAT.386`
+  with a modelled I2C controller: the BAR below and above 4 GB, `/NORELOC`
+  and the sources of the counter rate.
+- [d4h-answer-readings.md](d4h-answer-readings.md): `PLAT.VXD` and `PLAT.386`
+  beside `RDCUDOS.SYS` and WINUSB.SYS, which give the same INT 2Fh D4h answer.
 - [9x-module-tests.md](9x-module-tests.md): the 9x host's module tests,
   staged and run; three build with Open Watcom and `i2ctest.c` with gcc
   -m32, all four pass.

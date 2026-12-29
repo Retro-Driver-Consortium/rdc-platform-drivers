@@ -177,6 +177,42 @@ def step_b_self_test(contents, is_386=False):
         raise ValueError(f"self-test accepted {expected}")
 
 
+def link_inputs(path):
+    """The object files the link script beside a map names."""
+    script = Path(path).with_suffix(".lnk").read_text(encoding="ascii", errors="replace")
+    return {line.split(None, 1)[1].strip().lower() for line in script.splitlines()
+            if line.lower().startswith("file ")}
+
+
+def check_no_library(contents, inputs):
+    """PLATCORE.BIN and PLAT.386 hold only this build's objects: the map names every
+    module as object(source), and a library's module by the library, whatever its name."""
+    rows = [line.strip() for line in contents.splitlines() if line.startswith("Module:")]
+    if not rows:
+        raise ValueError("no module rows in the map")
+    found = []
+    for line in rows:
+        module = re.match(r"Module:[ \t]+([^(]*)\(", line)
+        if not module or module[1].lower() not in inputs:
+            found.append(line)
+    if found:
+        raise ValueError("library modules in the image:\n  " + "\n  ".join(found))
+
+
+def library_self_test(contents, inputs):
+    for row in ("Module: C:\\WATCOM\\lib386\\dos\\clib3r.lib(i8d)",
+                "Module: C:\\WATCOM\\lib386\\math387r.lib(sin)",
+                "Module: C:\\tools\\runtime.a(i8d)",
+                "Module: C:\\tools\\runtime.obj(i8d)"):
+        try:
+            check_no_library(f"{contents}\n{row}\n", inputs)
+        except ValueError as error:
+            if "library modules" in str(error):
+                continue
+            raise
+        raise ValueError(f"self-test accepted {row}")
+
+
 def check_pci_baseline(contents):
     symbols = re.findall(r"^[ 	]*[\da-f]+(?::[\da-f]+)?[*+]?[ 	]+(pci_\w+)[ 	]*$",
                          contents, re.M | re.I)
@@ -252,6 +288,12 @@ def main():
                 raise ValueError("USB symbols in the core:\n  " + "\n  ".join(found))
             if args.dos_client_free:
                 check_dos_client_free(contents)
+            name = Path(path).name.lower()
+            if name.endswith("core.map") or name == "vxd.map":
+                inputs = link_inputs(path)
+                check_no_library(contents, inputs)
+                if args.self_test:
+                    library_self_test(contents, inputs)
             if (args.self_test and not args.dos_client_free) or Path(path).name.lower() in VXD_MAPS:
                 check_vxd_layout(contents)
             if args.step_a and Path(path).name.lower() == "vxd9x.map":

@@ -46,6 +46,12 @@
 #define PLAT_PS2_STAND_IN  0xFFFC      /* V86 function 4 restored stand-in values */
 
 #define WINUSB_MX_BX       0x3357      /* its installation answer in BX */
+/* RDCUDOS.SYS and RDCUWAPI.COM of rdc-usb-dos give the same answer, for sound programs
+   written for WINUSB, and own none of the parts of record 0001, section 6 */
+#define RDCU_WAPI_CX       0x4157      /* RDCUWAPI.COM: CX 'WA', where WINUSB.SYS keeps CX */
+#define RDCU_HDR_NAME      0x0B        /* RDCUDOS.SYS: 'RDCUSB' here in the segment that */
+#define RDCU_NAME_LO       0x55434452UL /* the block's drvseg holds */
+#define RDCU_NAME_HI       0x4253
 #define WINUSB_VXD_ID      0x3D34      /* WINUSB.386, WINUSB.VXD */
 
 #endif

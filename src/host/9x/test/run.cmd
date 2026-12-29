@@ -37,6 +37,8 @@ set "INCLUDE=%WATCOM%\h"
 python -B "%SRC%dosclient.py" --self-test "%OUT%" || exit /b 1
 python -B "%SRC%ioscan.py" --self-test || exit /b 1
 python -B "%SRC%isrchain.py" --self-test "%OUT%\PLATDRV.SYS" || exit /b 1
+python -B "%SRC%rstunhook.py" || exit /b 1
+python -B "%SRC%initfits.py" || exit /b 1
 python -B "%SRC%ctlblock.py" --self-test "%OUT%\PLATDRV.SYS" || exit /b 1
 python -B "%SRC%dosresident.py" --self-test "%OUT%\PLATDRV.SYS" --core "%OUT%\PLATCORE.BIN" || exit /b 1
 python -B "%SRC%linkcheck.py" --dos-client-free --self-test "%OUT%\core.map" "%OUT%\prefix-core.map" "%OUT%\suffix-core.map" || exit /b 1

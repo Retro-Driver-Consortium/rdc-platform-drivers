@@ -54,6 +54,9 @@ if exist "%OUT%\*.obj" del "%OUT%\*.obj"
 if exist "%OUT%\*.lnk" del "%OUT%\*.lnk"
 if exist "%OUT%\*.map" del "%OUT%\*.map"
 
+rem PLATCORE.BIN and PLAT.386 link no library: a 64-bit divide or multiply that the
+rem compiler would call a helper for fails the link (core\tscdiv.h has them).
+
 rem =====================================================================
 rem PLATCORE.BIN: the 32-bit core, flat binary at 80004000h
 rem =====================================================================
@@ -76,7 +79,6 @@ pushd "%OUT%" || goto fail
 >> core.lnk echo option offset=0x80004000
 >> core.lnk echo option nodefaultlibs, quiet, map=core.map
 >> core.lnk echo disable 1023
-call :runtime_library core.lnk || (popd & goto fail)
 >> core.lnk echo order clname CODE segment _HDR clname DATA clname BSS segment _BSSHEAD clname STACK clname ZZEND
 >> core.lnk echo file dosent.obj
 for %%F in (winlib pci acpi acpigpio i2c i2cif dwi2c gpio i2c_result corent evring hostopt modload platdos) do (
@@ -154,7 +156,6 @@ pushd "%OUT%" || goto fail
 > vxd.lnk echo format windows vxd
 >> vxd.lnk echo name PLAT.386
 >> vxd.lnk echo option nodefaultlibs, quiet, offset=0, map=vxd.map
-call :runtime_library vxd.lnk || (popd & goto fail)
 >> vxd.lnk echo option description 'PLAT platform driver for Windows 3.x 386 enhanced mode'
 >> vxd.lnk echo segment _LTEXT preload nondiscardable
 >> vxd.lnk echo segment _LDATA preload nondiscardable

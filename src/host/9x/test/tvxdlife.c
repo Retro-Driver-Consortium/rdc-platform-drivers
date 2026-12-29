@@ -134,6 +134,7 @@ static u32 wait_limit_state;
 static int mock_other_vm, mock_v86_nest, n_dos_probes;
 static u32 mock_event_vm;
 static int mock_winsys;          /* WINUSB.SYS answers the D4h install check */
+static u16 mock_d4_cx, mock_d4_es, mock_d4_di;  /* what that answer has in CX and ES:DI */
 static int mock_winusb;          /* WINUSB.386 / WINUSB.VXD is loaded */
 static const char *mock_mouse_selection, *mock_boot_options;
 static int mock_winmouse;        /* mouse.drv is winmouse.drv */
@@ -230,6 +231,13 @@ u32 __cdecl vmm_page_alloc(u32 npages, u32 align, u32 maxphys, u32 flags, u32 *p
     return 1;
 }
 void __cdecl vmm_page_free(u32 h) { if (h == 1) n_page_free++; }
+static u32 mock_page_base, mock_absent_page = ~0UL;     /* counted from the VM's page 0 */
+static int mock_entry_fail;
+u32 __cdecl vmm_page_entry(u32 page, u32 *entry)
+{
+    *entry = page - mock_page_base == mock_absent_page ? 0x66 : 0x67;
+    return !mock_entry_fail;
+}
 u32 __cdecl vmm_map_phys(u32 phys, u32 len) { (void)phys; (void)len; return 0x90000000UL; }
 u32 __cdecl vmm_alloc_v86_cb(void *func, u32 ref)
 {
@@ -344,15 +352,24 @@ void __cdecl vmm_begin_nest_v86(struct crs *c) { (void)c; mock_v86_nest = 1; }
 void __cdecl vmm_end_nest(struct crs *c) { (void)c; mock_v86_nest = 0; }
 void __cdecl vmm_exec_int(u32 n, struct crs *c)
 {
-    (void)n;
+    if (n != 0x2F) n_bad_context++;
     if (c->eax == (u32)(WINUSB_MPLEX << 8)) n_dos_probes++;
     if (mock_winsys && !mock_other_vm && mock_v86_nest && c == &fakecrs &&
         c->eax == (u32)(WINUSB_MPLEX << 8)) {
         c->eax = 0xFF;
         c->ebx = WINUSB_MX_BX;
+        c->ecx |= mock_d4_cx;
+        if (mock_d4_es) {
+            c->es = mock_d4_es;
+            c->edi = mock_d4_di;
+        }
     } else {
         c->eax = 0;
         c->ebx = 0;
+#ifndef WIN9X
+        c->es = 0;
+        c->edi = 0;
+#endif
     }
 }
 void __cdecl vmm_save_client(void *buf, struct crs *c) { (void)buf; (void)c; }
@@ -3525,6 +3542,89 @@ static void test_plat_services(void)
           "PLAT query: 9x clears carry and preserves registers");
 }
 
+/* WINUSB.SYS is told from RDCUDOS.SYS and RDCUWAPI.COM, which give its answer. */
+static u16 rdcusb_drvseg = 0x10;
+static void rdcusb_case(const char *name, u32 magic, u16 es, u16 di, u16 cx, int stand_down,
+                        const char *what)
+{
+    static unsigned char memory[0x112000];      /* 1 MB, the HMA and the start of a page */
+    static struct wincb own;
+    unsigned char *low = (unsigned char *)(((u32)memory + 0xFFF) & ~0xFFFUL);
+    struct wincb *b = (struct wincb *)(low + ((u32)es << 4) + di), *saved = cb;
+    u32 saved_high = cur_high;
+    struct crs before;
+
+    memset(memory, 0, sizeof(memory));
+    b->magic = magic;
+    b->drvseg = rdcusb_drvseg;
+    memcpy(low + (rdcusb_drvseg << 4), "\xFF\xFF\xFF\xFF\xC2\x08\0\0\0\0\x01", 11);
+    memcpy(low + (rdcusb_drvseg << 4) + RDCU_HDR_NAME, name, 7);
+    /* the client's own ES:DI: a block that a program without ES:DI must not be judged by */
+    ((struct wincb *)(low + 0x3000))->magic = WIN_MAGIC;
+    ((struct wincb *)(low + 0x3000))->drvseg = rdcusb_drvseg;
+    cur_high = (u32)low;
+    mock_page_base = (u32)low >> 12;
+    mock_d4_es = es;
+    mock_d4_di = di;
+    fakecrs.es = 0x300;                 /* an answer without ES:DI leaves the caller's */
+    fakecrs.edi = 0;
+    mock_d4_cx = cx;
+    cb = &own;
+    memset(cb, 0, sizeof(*cb));
+    mock_winsys = 1;
+    before = fakecrs;
+    check(coexist_check(&fakecrs, 1) == 0 && !mock_v86_nest &&
+          ((cb->opts & OPT_NOI2C) != 0) == stand_down &&
+          (cb->opts2 & (OPT2_NOPS2 | OPT2_NOTP | OPT2_NOSMB)) ==
+          (stand_down ? (OPT2_NOPS2 | OPT2_NOTP | OPT2_NOSMB) : 0), what);
+    fakecrs = before;
+    mock_winsys = 0;
+    mock_d4_es = mock_d4_di = mock_d4_cx = 0;
+    mock_page_base = 0;
+    mock_absent_page = ~0UL;
+    mock_entry_fail = 0;
+    cur_high = saved_high;
+    cb = saved;
+}
+
+static void test_rdcusb_answer(void)
+{
+    const char *mouse = mock_mouse_selection;
+
+#ifndef WIN9X
+    mock_version = 0x30A;
+#endif
+    mock_mouse_selection = "platmou.drv";
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x140, 0, 0, 0, "D4h answer: RDCUDOS.SYS leaves I2C on");
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x1FF, 0x24, 0, 0, "D4h answer: RDCUDOS.SYS, block at an offset");
+    rdcusb_case("WINUSB ", WIN_MAGIC, 0x140, 0, 0, 1, "D4h answer: WINUSB.SYS turns I2C off");
+    rdcusb_case("RDCUDX ", WIN_MAGIC, 0x140, 0, 0, 1, "D4h answer: only the whole name counts");
+    rdcusb_case("RDCUSB ", 0, 0x140, 0, 0, 1, "D4h answer: not a block, taken for WINUSB.SYS");
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0, 0, 0, 1, "D4h answer: no ES:DI, taken for WINUSB.SYS");
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0xFFFF, 0xFFDD, 0, 1,
+                "D4h answer: a block over its segment's end is not read");
+    rdcusb_case("WINUSB ", 0, 0, 0, RDCU_WAPI_CX, 0, "D4h answer: RDCUWAPI.COM leaves I2C on");
+    /* the last block that ends with its segment, in the HMA */
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0xFFFF, 0xFFDC, 0, 0, "D4h answer: a block up to its segment's end");
+    mock_absent_page = 1;
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x140, 0, 0, 1, "D4h answer: the block's page not present");
+    mock_absent_page = 2;
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x1FF, 0, 0, 1, "D4h answer: the block's second page not present");
+    mock_absent_page = 2;
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x1FD, 0xC, 0, 0, "D4h answer: the page after the block does not matter");
+    mock_absent_page = 0;
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x140, 0, 0, 1, "D4h answer: the driver's page not present");
+    rdcusb_drvseg = 0xFF;               /* its name from 0FFBh to 1000h */
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x240, 0, 0, 0, "D4h answer: the driver's name over a page's end");
+    mock_absent_page = 1;
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x240, 0, 0, 1, "D4h answer: the name's last page not present");
+    rdcusb_drvseg = 0x10;
+    mock_entry_fail = 1;
+    rdcusb_case("RDCUSB ", WIN_MAGIC, 0x140, 0, 0, 1, "D4h answer: the page table cannot be read");
+    winsys_checked = winsys = 0;
+    mock_mouse_selection = mouse;
+}
+
 #ifdef WIN9X
 static void test_plat_arrival(void)
 {
@@ -3929,6 +4029,7 @@ int main(int argc, char **argv)
     mock_version = 0x400;
     test_plat_services();
     test_plat_arrival();
+    test_rdcusb_answer();
     test_probe_system_vm();
     test_amd_dynamic_start();
     test_pci_start_revoked();
@@ -4314,6 +4415,7 @@ int main(void)
     test_plat_services();
     cb = &dos_session.control;
     dos_vm.client = (u32)&dos_crs;
+    test_rdcusb_answer();
     test_win31_event_allocation();
     test_win31_post_poll_recovery(0);
     test_win31_post_poll_recovery(1);

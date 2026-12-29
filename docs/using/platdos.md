@@ -2,6 +2,18 @@
 
 Set DOS driver options on the PLATDRV.SYS line in CONFIG.SYS.
 
+PLATDRV.SYS needs a processor with a time stamp counter. While it starts it
+measures the counter's rate with the timer chip's speaker channel (channel 2):
+port 61h is put back, the channel's count stays the measurement's, and every
+program that sounds the speaker sets its own. Where that gives no usable rate,
+it times one second of the real-time clock, read through the BIOS, which makes
+the start longer, by about four seconds at most on most PCs: the wait is given
+up after 77 BIOS timer ticks, checked after each reading of the clock (a slow
+BIOS, or a tick that is lost or stands still, adds to it). This step needs the new
+PLATDRV.SYS: one from before loads a new PLATCORE.BIN and goes on without it.
+Where neither gives a rate, it assumes 6 GHz and says so in the log: its waits are then longer, never
+shorter, and it polls once each BIOS timer tick (every 55 ms).
+
 Install PLATDRV.SYS and PLATCORE.BIN as a pair, including when rolling
 back. The 0123h loader rejects a core with a missing or mismatched
 pairing version.
@@ -64,6 +76,12 @@ In Windows 3.x enhanced mode PLAT.386 0.3.x supplies the I2C controllers
 and bus interface only; input comes from RDCHID.386 with RDCMOU.DRV.
 
 - /NOI2C leaves the I2C controllers disabled.
+- /NORELOC moves no PCI BAR. An I2C controller whose registers are above
+  4 GB is then left alone, and the log says so. Without the switch, BARs are
+  moved only while the driver starts. Later, in DOS and in Windows 3.x
+  enhanced mode, a controller above 4 GB is left alone, and so is one that is
+  no longer where it was last used: in DOS since the driver started, in
+  enhanced mode since PLAT.386 first used it.
 - /NOSMB, /NOTP and /NOPS2 are accepted for compatibility. Their option
   bits have no effect on the DOS or enhanced-mode bus host.
 - The resident also reads /NOKBC for A20 ordering. If A20 is off during

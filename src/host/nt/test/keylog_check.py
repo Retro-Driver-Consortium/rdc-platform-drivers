@@ -292,6 +292,15 @@ EXEMPTIONS = {
      r'kprintf("vxd: dynamic load, VMM %lx\n",vmm_version())'):
         "VMM version at dynamic load.",
     ("src/i2c/i2chid/dwi2c.c",
+     r'kprintf("i2c: %02x:%02x.%u: registers moved since the start, controller left alone\n",p->bus,p->dev,p->fn)'):
+        "PCI address of a controller whose BAR moved.",
+    ("src/i2c/i2chid/dwi2c.c",
+     r'kprintf("i2c: %02x:%02x.%u: registers above 4 GB, controller left alone\n",p->bus,p->dev,p->fn)'):
+        "PCI address of a controller with its BAR above 4 GB.",
+    ("src/i2c/i2chid/dwi2c.c",
+     r'kprintf("i2c: %02x:%02x.%u: no room to note its registers, controller left alone\n",p->bus,p->dev,p->fn)'):
+        "PCI address of a controller whose BAR could not be noted.",
+    ("src/i2c/i2chid/dwi2c.c",
      r'DBG("i2c: %08lx: component type %08lx, not a DesignWare I2C\n",phys,rd(c,IC_COMP_TYPE))'):
         "Controller MMIO base and component type register.",
     ("src/i2c/i2chid/dwi2c.c",

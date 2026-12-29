@@ -81,6 +81,7 @@ static int route_boot;
 static void real_shutdown(void);
 u32 plat_mode = PM_VXD;
 u32 dbg_level;
+int i2c_may_move;                           /* dwi2c.c */
 int i2c_pci_class(const struct pcidev *p)
 {
     /* the rule of dwi2c.c: class 0C80h, or Intel 1180h with a listed id (here 31AC) */

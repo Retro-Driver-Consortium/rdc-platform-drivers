@@ -7,6 +7,7 @@
 #include "hostopt.h"
 #include "winmod.h"
 #include "modload.h"
+#include "tscdiv.h"
 
 u32 plat_mode = PM_DOS;
 
@@ -101,11 +102,36 @@ void plat_putc(char c)
     }
 }
 
+/* An assumed rate (see calibrate) is faster than the counter, so the counter alone would
+   run slow between the calls into the core. There the BIOS tick (55 ms) carries the time,
+   and the counter only what passes inside a call, where the tick stands still. A step of
+   more than a minute (midnight, the clock set, a long stop) counts as one tick. Never goes
+   back. */
+static int tsc_assumed;
+static u32 tick_seen, tick_ms, last_ms;
+static u64 tick_tsc;
+
+static u32 assumed_ms(void)
+{
+    u64 now = rdtsc64();
+    u32 t = bios_ticks(), d = t - tick_seen;
+    if (d) {
+        if (d > 1092UL) d = 1;
+        tick_seen = t;
+        tick_ms += d * 55UL;
+        if ((s32)(last_ms - tick_ms) > 0) tick_ms = last_ms;
+        tick_tsc = now;
+    }
+    last_ms = tick_ms + tsc_ms(now - tick_tsc, tsc_per_ms);
+    return last_ms;
+}
+
 /* milliseconds from the TSC. The BIOS tick count is not usable: timer interrupts are
    lost while the core runs with interrupts disabled. */
 u32 plat_ms(void)
 {
-    return ms_base + (u32)((rdtsc64() - tsc_base) / tsc_per_ms);
+    if (tsc_assumed) return assumed_ms();
+    return ms_base + tsc_ms(rdtsc64() - tsc_base, tsc_per_ms);
 }
 
 void plat_udelay(u32 us)
@@ -181,50 +207,161 @@ void plat_kick(void)
     cb->flags |= CBF_KICK;
 }
 
-/* PIT channel 0 count (latched) */
-static u16 pit0(void)
+/* The time stamp counter's rate, measured at INIT only, from the first of these that
+   gives one:
+   1. timer chip channel 2, 10 ms;
+   2. the real-time clock: one whole second between two changes of its seconds, which the
+      loader reads through the BIOS (INT 1Ah, AH=02h). The core never touches the CMOS.
+      It needs a loader that calls again (CPF_AGAIN);
+   3. TSC_KHZ_ASSUMED, above any PC of these systems: delays come out longer, never
+      shorter (plat_udelay's 32-bit product holds 715 ms at it), and plat_ms follows the
+      BIOS tick. */
+#define TSC_KHZ_ASSUMED 6000000UL
+#define CH2_POLLS 500000UL
+#define CLOCK_TICKS 77                  /* the wait's limit in BIOS ticks passed (4.2 s) */
+#define CLOCK_STILL 250000UL            /* calls with no new tick: the tick stands still */
+#define BIOS_DAY 0x1800B0UL             /* the tick count starts again from 0 here */
+
+static u8 clock_waiting, clock_seen, clock_second, clock_retried, clock_carried;
+static u32 clock_calls, clock_tick, clock_start;
+static u64 clock_t0, clock_stamp, clock_stamp2;   /* of the two calls before this one */
+static u32 clock_slack;                            /* how unsure the first change is */
+
+/* the rate khz if a processor can have it (see tscdiv.h), else 0 */
+static u32 plausible(u32 khz)
 {
-    u8 lo, hi;
-    outb(0x43, 0x00);
-    lo = inb(0x40);
-    hi = inb(0x40);
-    return (u16)(lo | (hi << 8));
+    return khz >= TSC_KHZ_MIN && khz <= TSC_KHZ_MAX ? khz : 0;
 }
 
-/* TSC calibration against PIT channel 2 (10 ms one-shot). Where its output never shows in
-   port 61h, channel 0 (the timer tick, always running) is counted instead. */
-static void calibrate(void)
+/* One 10 ms one-shot of channel 2. It counts only when its output (port 61h bit 5) read
+   low after the start and high later: a channel that does not run, or an output that
+   never moves, gives 0. Port 61h, with the gate, is put back. */
+static u32 ch2_khz(void)
 {
-    u32 t0, t1, n = 0;
+    rdcu_u64 d;
+    u64 t0;
+    u32 n;
+    int low = 0, high = 0;
     u8 v = inb(0x61);
     outb(0x61, (u8)((v & ~0x02) | 0x01));
     outb(0x43, 0xB0);                   /* ch2, lobyte/hibyte, mode 0 */
     outb(0x42, (u8)(11932 & 0xFF));
+    t0 = rdtsc64();                     /* before the count starts: an error only adds */
     outb(0x42, (u8)(11932 >> 8));
-    t0 = rdtsc_lo();
-    while (!(inb(0x61) & 0x20) && ++n < 500000UL) ;
-    t1 = rdtsc_lo();
-    outb(0x61, v);
-    if (n >= 500000UL) {
-        u32 clocks = 0;
-        u16 prev, cur;
-        int sq;
-        outb(0x43, 0xE2);               /* read back the status of channel 0: its mode */
-        sq = ((inb(0x40) >> 1) & 3) == 3;     /* square wave: two counts per clock */
-        prev = pit0();
-        t0 = rdtsc_lo();
-        for (n = 0; clocks < 11932UL && n < 5000000UL; n++) {
-            cur = pit0();
-            clocks += (u16)(prev - cur) >> sq;
-            prev = cur;
-        }
-        t1 = rdtsc_lo();
-        if (clocks) t1 = t0 + (u32)(((u64)(t1 - t0) * 11932UL) / clocks);
+    for (n = 0; n < CH2_POLLS && !high; n++) {
+        if (!(inb(0x61) & 0x20)) low = 1;
+        else high = low;
     }
-    tsc_per_ms = (t1 - t0) / 10;
-    tsc_per_us = tsc_per_ms / 1000;
-    if (!tsc_per_ms) tsc_per_ms = 1;
-    if (!tsc_per_us) tsc_per_us = 1;
+    d.v = rdtsc64() - t0;
+    outb(0x61, v);
+    if (!high || d.w[1]) return 0;
+    return plausible(d.w[0] / 10);
+}
+
+/* the BCD second after s */
+static u8 bcd_next(u8 s)
+{
+    s++;
+    if ((s & 15) > 9) s += 6;
+    return (u8)(s > 0x59 ? 0 : s);
+}
+
+/* One reading of the real-time clock, made by the loader just before this call and handed
+   over in the flags: the BCD seconds, or CPF_NOCLOCK. 0: call again. 1: over, with the
+   rate in *khz, or 0 there when the clock gave none. One CPF_NOCLOCK is read again, and
+   the sample starts again, as a change may have passed with it; two in a row end the
+   wait. A second begins only with a change to the successor of the value before. Any
+   other change means a second passed unread: once, the sample is dropped and the next
+   change waited for, as the one that showed the gap was read late.
+
+   A change lies between the reading that showed it and the last that did not, so
+   between this call and the one two before. The second is timed from the earliest time
+   it can have begun to the latest it can have ended: the rate never comes out low,
+   whatever pause falls where. Where more than a sixteenth of what was so timed is
+   unsure, the sample is dropped as well, once. */
+static int clock_step(u32 flags, u32 *khz)
+{
+    u64 t = rdtsc64();                  /* at once: the change was just seen */
+    u64 since = clock_stamp2;           /* before the last reading with the old value */
+    rdcu_u64 unsure, span;
+    u32 slack;
+    u32 tick = bios_ticks();            /* runs between the calls, not inside one */
+    u8 s = (u8)(flags >> CPF_SECOND);
+    *khz = 0;
+    clock_stamp2 = clock_stamp;
+    clock_stamp = t;
+    if ((tick >= clock_start ? tick : tick + BIOS_DAY) - clock_start >= CLOCK_TICKS) return 1;
+    if (tick != clock_tick) {
+        clock_tick = tick;
+        clock_calls = 0;
+    } else if (++clock_calls >= CLOCK_STILL) {
+        return 1;
+    }
+    if (flags & CPF_NOCLOCK) {
+        if (clock_carried) return 1;
+        clock_carried = 1;
+        clock_seen = 0;                 /* a change may have passed: start the sample again */
+        return 0;
+    }
+    clock_carried = 0;
+    if ((s & 15) > 9 || s > 0x59) return 1;
+    if (!clock_seen) {
+        clock_seen = 1;                 /* the value to start from */
+        clock_second = s;
+        return 0;
+    }
+    if (s == clock_second) return 0;
+    if (s != bcd_next(clock_second)) {
+        if (clock_retried) return 1;
+        clock_retried = 1;
+        clock_seen = 1;                 /* not the start of a second: wait for the next */
+        clock_second = s;
+        return 0;
+    }
+    unsure.v = t - since;
+    slack = unsure.w[1] || unsure.w[0] > 0x7FFFFFFFUL ? 0x7FFFFFFFUL : unsure.w[0];
+    if (clock_seen == 2) {
+        span.v = t - clock_t0;
+        if (clock_slack + slack <= rdcu_div64(span.v, 16)) {
+            *khz = plausible(rdcu_div64(span.v, 1000));
+            return 1;
+        }
+        if (clock_retried) return 1;
+        clock_retried = 1;
+        clock_seen = 1;                 /* wait for another change to start from */
+        clock_second = s;
+        return 0;
+    }
+    clock_seen = 2;                     /* a change: a second begins */
+    clock_second = s;
+    clock_t0 = since;
+    clock_slack = slack;
+    return 0;
+}
+
+/* 1: the rate is set. 0: the real-time clock is being waited for, call again. */
+static int calibrate(u32 flags)
+{
+    u32 khz = 0;
+    if (!clock_waiting) {
+        khz = ch2_khz();
+        if (!khz) khz = ch2_khz();
+        if (!khz && (flags & CPF_AGAIN)) {
+            clock_waiting = 1;
+            clock_seen = clock_retried = clock_carried = 0;
+            clock_calls = 0;
+            clock_tick = clock_start = bios_ticks();
+            clock_stamp = clock_stamp2 = rdtsc64();
+            return 0;
+        }
+    } else if (!clock_step(flags, &khz)) {
+        return 0;
+    }
+    clock_waiting = 0;
+    tsc_assumed = !khz;
+    tsc_per_ms = khz ? khz : TSC_KHZ_ASSUMED;
+    tsc_per_us = (tsc_per_ms + 999) / 1000;     /* upwards: a delay is never short */
+    return 1;
 }
 
 static void session(void)
@@ -256,26 +393,34 @@ u32 __cdecl ent_sbtick(u32 arg)
 }
 
 /* ---- entry points listed in the PLATCORE.BIN header ---- */
+#define PLAT_INIT_AGAIN 2       /* winstor.asm: INIT_AGAIN */
+
 u32 __cdecl ent_init(struct core_params *p)
 {
     struct wincb *c = (struct wincb *)p->cb_lin;
     u32 r;
     cb = c;                                          /* hostopt_parse reads the control block */
-    if (p->options_lin) hostopt_parse((const char *)p->options_lin);   /* before the log bits below are read */
-    if (c->opts & OPT_COM1) {
-        com_port = 0x3F8;
-        outb(0x3FB, 0x80); outb(0x3F8, 1); outb(0x3F9, 0);   /* 115200 8N1 */
-        outb(0x3FB, 0x03); outb(0x3FC, 0x03); outb(0x3FA, 0xC7);
+    if (!clock_waiting) {                           /* not again on the calls that follow */
+        if (p->options_lin) hostopt_parse((const char *)p->options_lin);   /* before the log bits below are read */
+        if (c->opts & OPT_COM1) {
+            com_port = 0x3F8;
+            outb(0x3FB, 0x80); outb(0x3F8, 1); outb(0x3F9, 0);   /* 115200 8N1 */
+            outb(0x3FB, 0x03); outb(0x3FC, 0x03); outb(0x3FA, 0xC7);
+        }
+        scr_on = (c->opts & OPT_SCREEN) != 0;
     }
-    scr_on = (c->opts & OPT_SCREEN) != 0;
-    calibrate();
+    if (!calibrate(p->flags)) return PLAT_INIT_AGAIN;
     tsc_base = rdtsc64();
     ms_base = bios_ticks() * 55UL;
+    tick_seen = bios_ticks();
+    tick_ms = last_ms = ms_base;
+    tick_tsc = tsc_base;
     session();
-    c->tsc_khz = tsc_per_ms;
+    c->tsc_khz = tsc_assumed ? 0 : tsc_per_ms;      /* PLAT.386 then measures its own */
     mod_window(p->reserved[1] == PLAT_MOD_BASE ? PLAT_MOD_BASE : 0);
     r = (u32)core_init(p);
-    kprintf("dos: TSC %lu kHz\n", tsc_per_ms);
+    if (tsc_assumed) kprintf("dos: TSC rate not measured, %lu kHz assumed\n", tsc_per_ms);
+    else kprintf("dos: TSC %lu kHz\n", tsc_per_ms);
     session_end();
     return r;
 }

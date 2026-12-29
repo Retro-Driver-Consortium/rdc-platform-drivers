@@ -85,6 +85,9 @@ OPT2_NOTPVOL    equ 4000h
 OPT2_USBSB      equ 8000h
 
 FN_INIT         equ 0
+INIT_AGAIN      equ 2                   ; FN_INIT: call again (platdos.c)
+CPF_AGAIN       equ 2                   ; core_params.flags, as in core.h
+CPF_NOCLOCK     equ 4
 FN_POLL         equ 2
 FN_API          equ 4
 FN_SHUTDOWN     equ 5
@@ -152,6 +155,7 @@ old2f           dd 0
 old08           dd 0
 old13           dd 0
 old28           dd 0
+old19           dd 0
 tick16          dw 0FFFFh
 xmsentry        dd 0
 emb_handle      dw 0
@@ -365,8 +369,8 @@ interrupt:
         les bx, [cs:reqptr]
         cmp byte [es:bx+2], 0
         jne .not0
-        call is386                      ; INIT: before the first 32-bit instruction
-        jnc .not0
+        jmp init_fits                   ; INIT: is the whole driver in memory, then is386,
+.asked: jnc .not0                       ; before the first 32-bit instruction
         push cs
         pop ds
         mov dx, msg_no386
@@ -492,7 +496,8 @@ common_ret:
 ; The normal raw switch tries XMS local enable first, then the fast gate at port 92h.
 ; With /NOKBC the raw switch tries port 92h first, then XMS if the fast gate fails.
 ; The private poll-stack path uses port 92h alone because an interrupt can arrive
-; during an XMS operation. The return path restores any gate state changed here.
+; during an XMS operation; INT 19h may ask XMS, as what it interrupted never goes on.
+; The return path restores any gate state changed here.
 ; CF set: A20 could not be enabled.
 a20_check:                      ; CF clear when A20 is enabled
         push ds
@@ -972,6 +977,97 @@ int13:
         popf
         IRETRES
 
+; INT 19h starts DOS again with the vectors as they are, and the new DOS loads over the
+; memory this driver is in: the poll ends, the core stops its I2C controllers, and every
+; pointer to a handler of this driver goes back (record 0001, section 5). In a DOS box of
+; Windows enhanced mode the machine goes on, and the hardware is Windows': the box's own
+; vectors alone.
+int19:
+        cli
+        cmp byte [cs:handover], 0
+        jne .vectors
+        mov byte [cs:dos_poll], 0
+        cmp byte [cs:irq_onstk], 0
+        jne .vectors                    ; from inside a poll: the core is busy
+        mov [cs:irq_ss], ss
+        mov [cs:irq_sp], sp
+        push cs
+        pop ss
+        mov sp, irq_stack_top
+        push eax
+        push ebx
+        mov eax, FN_SHUTDOWN
+        xor ebx, ebx
+        call callcore
+        pop ebx
+        pop eax
+        cli
+        mov ss, [cs:irq_ss]
+        mov sp, [cs:irq_sp]
+.vectors:
+        call rst_unhook
+        jmp far [cs:old19]
+
+; Every far pointer to a handler of this driver in DOS's memory gets what that handler
+; found: the vectors, and the copies other programs keep of them. MS-DOS's stacks (STACKS=,
+; on by default) take INT 08h over after this driver, and DOS's own INT 19h puts back what
+; they found. A pointer is one of these only where its segment is CS and its offset a
+; handler's entry; a later program's vector stays. Every register kept; IF clear. After
+; rdc-usb-dos, src/dos/rdcures.inc, rdcu_rst_unhook.
+rst_vecs:       ; the handler's offset, 8000h added so that a row is no pointer itself;
+                ; the offset of the vector found
+                dw int08 + 8000h, old08
+                dw int13 + 8000h, old13
+                dw int28 + 8000h, old28
+                dw int2f + 8000h, old2f
+                dw int19 + 8000h, old19
+RST_NVEC        equ ($ - rst_vecs) / 4
+
+rst_unhook:
+        cld
+        pushad
+        push ds
+        push es
+        push cs
+        pop ds
+        xor bx, bx
+        mov es, bx
+        mov bp, [es:0413h]              ; DOS's memory in KB; the BIOS's data lies above
+        shl bp, 6
+        dec bp                          ; no pointer read or written reaches beyond
+        cmp byte [handover], 0
+        je .para
+        mov bp, 40h
+.para:  mov es, bx
+        mov di, 15
+.byte:  mov ax, cs
+        cmp [es:di+2], ax
+        jne .next
+        mov si, rst_vecs
+        mov cx, RST_NVEC
+.own:   lodsw
+        sub ax, 8000h
+        cmp ax, [es:di]
+        lodsw
+        je .ours
+        loop .own
+        jmp short .next
+.ours:  xchg ax, si
+        mov eax, [si]
+        cmp eax, [es:di]                ; found itself: left, not for ever
+        je .next
+        mov [es:di], eax
+        jmp .byte
+.next:  dec di
+        jns .byte
+        inc bx
+        cmp bx, bp
+        jb .para
+        pop es
+        pop ds
+        popad
+        ret
+
 ; CF clear when the interrupted code may be suspended for a poll: DOS is not inside
 ; a function (InDOS, critical error) and no BIOS disk call is in progress. DOS calls
 ; HIMEM and the BIOS from inside its functions; a mode switch in the middle of those
@@ -1025,20 +1121,109 @@ do_poll:
 
 indos_ptr       dd 0            ; DOS InDOS flag (critical error flag at -1)
 in13            db 0            ; nesting of BIOS disk calls
+; below init_fits, whose way uses them
+rq_ss           dw 0
+rq_sp           dw 0
+rq_onstk        db 0
                 align 4
 vstack:         times 64 db 0
 vstack_top:
                 align 4
 rq_stack:       times 1024 db 0
 rq_stack_top:
-irq_stack:      times 1024 db 0
+irq_stack:
+; FreeDOS's DEVICEHIGH does not hold the file's length to the upper memory block and reads
+; it past the block's end, where there may be no memory. INIT asks here, before it reaches
+; the part that may be missing: this stack is low in the driver and in use only once INIT
+; has hooked an interrupt. The end is the INIT request's; one that is not above the driver
+; was not given. As RDCUDOS.SYS does (its init_fits).
+        cpu 8086
+init_fits:
+        push ax
+        push cx
+        push dx
+        mov ax, [es:bx+0Eh]
+        mov cl, 4
+        shr ax, cl
+        add ax, [es:bx+10h]             ; the end, in paragraphs
+        jc .yes
+        mov dx, cs
+        cmp ax, dx
+        jbe .yes
+        add dx, (initbuf - $$ + 15) / 16
+        jc .yes
+        cmp ax, dx                      ; the end itself is too near: the last paragraph may
+        ja .yes                         ; be FreeDOS's own
+        ; There FreeDOS keeps the MCB that leads to its next upper memory block. This file
+        ; has overwritten it, and DOS would stop at its next look at the chain: it is ended
+        ; there, only where the free MCB before the driver leads to it and it is damaged.
+        dec ax
+        mov dx, cs
+        cmp dx, 0A000h
+        jb .say
+        push ax
+        mov ax, 3000h
+        int 21h
+        pop ax
+        cmp bh, 0FDh
+        jne .say
+        mov bx, cs
+        mov cx, 2                       ; the first driver high lies two paragraphs up
+.mcb:   dec bx
+        mov es, bx
+        mov dx, [es:3]
+        add dx, bx
+        inc dx
+        cmp dx, ax
+        jne .next
+        cmp byte [es:0], 'M'
+        jne .next
+        cmp word [es:1], 0
+        je .link
+.next:  loop .mcb
+        jmp short .say
+.link:  mov es, ax
+        cmp byte [es:0], 'M'
+        jne .end
+        cmp word [es:1], 8
+        jne .end
+        cmp word [es:8], 'SC'
+        je .say
+.end:   mov byte [es:0], 'Z'
+        mov word [es:1], 8
+        mov word [es:3], 0
+        mov word [es:8], 'SC'
+        mov word [es:10], 0
+.say:   push cs
+        pop ds
+        mov dx, msg_noroom
+        mov ah, 09h
+        int 21h
+        les bx, [cs:reqptr]
+        mov byte [es:bx+0Dh], 0
+        mov word [es:bx+0Eh], 0
+        mov [es:bx+10h], cs
+        mov word [es:bx+3], 810Ch       ; error, done, general failure
+        pop dx
+        pop cx
+        pop ax
+        pop es
+        pop ds
+        ret
+.yes:   pop dx
+        pop cx
+        pop ax
+        call is386
+        jmp interrupt.asked
+; DRAFT
+msg_noroom      db DRVNAME, ': not loaded, too little upper memory: use DEVICE= on this line,', 13, 10
+                db 'or NOEMS on the line of JEMM386', 13, 10, '$'
+        cpu default
+                times 1024 - ($ - irq_stack) db 0
 irq_stack_top:
-rq_ss           dw 0
-rq_sp           dw 0
 irq_ss          dw 0
 irq_sp          dw 0
 irq_onstk       db 0
-rq_onstk        db 0
 
 resident_end:
 
@@ -1184,19 +1369,39 @@ do_init:
 .mxok:  mov al, [mplex]
         mov [cb+CB_MPLEX], al
         ; coexistence with WINUSB (record 0001 section 6): if WINUSB.SYS answers its install
-        ; check, the core leaves I2C disabled (PCI relocation still runs)
+        ; check, the core leaves I2C disabled (PCI relocation still runs). RDCUDOS.SYS and
+        ; RDCUWAPI.COM of rdc-usb-dos give the same answer and own none of these parts
         push ds
         push es
         mov ah, WINUSB_MPLEX
         xor al, al
         xor bx, bx
+        xor cx, cx
+        xor di, di
+        mov es, di
         int 2Fh
+        mov si, es
         pop es
         pop ds
         cmp al, 0FFh
         jne .nowinusb
         cmp bx, WINUSB_MX_BX
         jne .nowinusb
+        cmp cx, RDCU_WAPI_CX
+        je .nowinusb
+        push es
+        mov es, si
+        cmp di, 0FFFEh - CB_DRVSEG      ; no read past the segment's end
+        ja .theirs
+        cmp dword [es:di], 42433357h    ; the block, as [cb+CB_MAGIC]
+        jne .theirs
+        mov es, [es:di+CB_DRVSEG]
+        cmp dword [es:RDCU_HDR_NAME], RDCU_NAME_LO
+        jne .theirs
+        cmp word [es:RDCU_HDR_NAME+4], RDCU_NAME_HI
+.theirs:
+        pop es                          ; the flags stay: ZF set for RDCUDOS.SYS
+        je .nowinusb
         or dword [cb+CB_OPTS], OPT_NOI2C
         or word [cb+CB_OPTS2], OPT2_NOTP | OPT2_NOPS2 | OPT2_NOSMB
         mov dx, msg_winusb
@@ -1300,11 +1505,29 @@ do_init:
         mov byte [core_ok], 1
         or word [cb+CB_FLAGS], CBF_DOSCORE
 
-        ; core_init(params)
+        ; core_init(params). INIT_AGAIN: the core is timing a second of the real-time
+        ; clock. It is called again with the seconds the BIOS gives now, interrupts on
+        ; between the calls
+.coreinit:
         mov eax, FN_INIT
         mov ebx, [drv_lin]
         add ebx, params
         call callcore
+        cmp eax, INIT_AGAIN
+        jne .coredone
+        mov ah, 02h
+        clc                             ; some BIOSes leave the carry as it was
+        int 1Ah
+        mov eax, CPF_AGAIN              ; keeps the carry
+        jc .noclock
+        mov ah, dh                      ; CPF_SECOND
+        jmp .setflags
+.noclock:
+        or al, CPF_NOCLOCK
+.setflags:
+        mov [p_flags], eax
+        jmp .coreinit
+.coredone:
         test eax, eax
         jnz .skip_modules
         call load_modules
@@ -1340,6 +1563,10 @@ do_init:
         mov di, old2f
         mov dx, int2f
         call hook
+        mov al, 19h
+        mov di, old19
+        mov dx, int19
+        call hook
 
         ; SIS for Windows enhanced mode
         mov word [sis_path], cb+CB_VXDPATH
@@ -1372,7 +1599,7 @@ p_pool_phys     dd 0
 p_pool_size     dd 0
 p_cb_lin        dd 0
 p_mode          dd 1
-p_flags         dd 0
+p_flags         dd CPF_AGAIN
 p_ring_lin      dd 0            ; core_params.reserved[0]
 p_mod_base      dd 0            ; core_params.reserved[1]
 p_optline       dd 0            ; core_params.options_lin

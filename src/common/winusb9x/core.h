@@ -179,6 +179,9 @@ extern u32 core_flags;
 
 int core_init(struct core_params *p);
 #define CPF_PNP 1                   /* core_params.flags: controllers come from core_pnp_start */
+#define CPF_AGAIN 2                 /* core_params.flags, DOS: the loader repeats FN_INIT while asked to */
+#define CPF_NOCLOCK 4               /* before a repeat: INT 1Ah gave no time */
+#define CPF_SECOND 8                /* and the bit where its BCD seconds (DH) stand */
 int core_pnp_start(struct pcidev *d);           /* one devnode, validated PCI resources */
 int core_pnp_start_boot(void);                  /* static VxD of Windows 9x: controllers of the BIOS drives now */
 int core_pnp_stop(u32 bdf, int hw);
