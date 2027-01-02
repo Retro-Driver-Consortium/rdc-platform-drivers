@@ -10,13 +10,17 @@ int pkg_enumerates(void)
 
 int pkg_devnode_kind(const char *id)
 {
-    static const char *const amd[] = { "AMD0010", "AMDI0010", "AMDI0510" };
+    static const char *const ids[] = {
+        "AMD0010", "AMDI0010", "AMDI0510",
+        "80860F41", "808622C1", "INT33C2", "INT33C3", "INT3432", "INT3433",     /* Intel, record 0011 */
+        "INT3446", "INT3447", "80865AAC"
+    };
     int i;
     if (!strncmp(id, "ACPI\\", 5)) {
         const char *hwid = id + 5;
-        for (i = 0; i < (int)ARRAY_SIZE(amd); i++) {
-            int n = (int)strlen(amd[i]);
-            if (!strncmp(hwid, amd[i], n) && (!hwid[n] || hwid[n] == '\\')) return PK_ACPI_I2C;
+        for (i = 0; i < (int)ARRAY_SIZE(ids); i++) {
+            int n = (int)strlen(ids[i]);
+            if (!strncmp(hwid, ids[i], n) && (!hwid[n] || hwid[n] == '\\')) return PK_ACPI_I2C;
         }
     }
     return 0;

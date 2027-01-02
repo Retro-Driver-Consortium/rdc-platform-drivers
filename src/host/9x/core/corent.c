@@ -18,6 +18,11 @@ static int module_poll_busy, module_resume_pending;
 extern int i2c_may_move;                    /* dwi2c.c */
 #endif
 static u32 firmware_i2c_attempt;
+#ifdef WIN9X
+static volatile int firmware_i2c_again, firmware_i2c_wake, firmware_i2c_late;
+static int wake_tries, missing_seen;
+#define WAKE_TRIES 5                            /* after 0.5, 1, 2, 4 and 8 s */
+#endif
 static struct pcidev pcis[256];
 static int npci;
 static u32 start_ms;
@@ -29,9 +34,50 @@ static void start_legacy_i2c(void)
 
 static void start_firmware_i2c(void)
 {
+#ifdef WIN9X
+    /* A poll holds the I2C guard: this start then fails, and the next one follows the stop. */
+    if (firmware_i2c_wake) {
+        int recheck = firmware_i2c_wake > 1;
+        firmware_i2c_wake = 0;
+        if (core_flags & CF_STARTED) {
+            wake_tries = 1;
+            if (recheck || !i2c_firmware_intact()) i2c_suspend_firmware();
+            else if (!firmware_i2c_again && !firmware_i2c_retry) {
+                firmware_i2c_attempt = plat_ms();       /* nothing was lost: they stay open */
+                return;
+            }
+        }
+    }
+    if (firmware_i2c_again) {
+        firmware_i2c_again = missing_seen = 0;          /* all are opened anew: none comes late */
+        if (core_flags & CF_STARTED) i2c_stop_firmware();
+    }
+#endif
     firmware_i2c_retry = i2c_start_owner(pcis, 0, I2C_OWN_NONE) < 0;
     firmware_i2c_attempt = plat_ms();
+#ifdef WIN9X
+    if (!firmware_i2c_retry) {
+        int n = i2c_firmware_missing(0);
+        if (n < missing_seen) firmware_i2c_again = 1;   /* one came late: its clients see it after a new start */
+        missing_seen = n;
+    }
+#endif
 }
+
+#ifdef WIN9X
+/* A controller can answer some time after the wake. */
+static void wake_firmware_i2c(void)
+{
+    if (firmware_i2c_late) {
+        firmware_i2c_late = 0;
+        wake_tries = 1;
+        firmware_i2c_attempt = plat_ms();
+    }
+    if (!wake_tries || firmware_i2c_retry || plat_ms() - firmware_i2c_attempt < (250UL << wake_tries)) return;
+    if (++wake_tries > WAKE_TRIES + 1 || !(missing_seen = i2c_firmware_missing(1))) wake_tries = 0;
+    else start_firmware_i2c();
+}
+#endif
 
 int core_init(struct core_params *p)
 {
@@ -78,6 +124,35 @@ int core_init(struct core_params *p)
 #if defined(WIN9X) || defined(PLAT_DOS_CORE)
 /* ---- Plug and Play (Windows 95/98/ME): the Configuration Manager hands the PCI functions
    over one by one ---- */
+#ifdef WIN9X
+/* Windows stops one of the firmware's controllers, which share an owner: the next poll opens
+   those that are left. The registers are left alone, as they may be another's already. */
+void core_pnp_firmware_stop(void)
+{
+    if (!pnp_mode) return;
+    i2c_stop_firmware();
+    firmware_i2c_again = 1;
+}
+
+/* In a Configuration Manager call: the next poll does it. */
+void core_pnp_firmware_again(void)
+{
+    firmware_i2c_again = 1;
+}
+
+/* In a power message. A PCI function gets its own from the Configuration Manager. */
+void core_pnp_firmware_wake(int recheck)
+{
+    firmware_i2c_wake = recheck ? 2 : 1;
+}
+
+/* Windows wakes the device of one. */
+void core_pnp_firmware_late(void)
+{
+    firmware_i2c_late = 1;
+}
+#endif
+
 int core_pnp_start(struct pcidev *d)
 {
     if (!pnp_mode) return -2;
@@ -127,6 +202,10 @@ void core_poll(void)
         i2cif_pump();
         if (pnp_mode && firmware_i2c_retry && plat_ms() - firmware_i2c_attempt >= 500)
             start_firmware_i2c();
+#ifdef WIN9X
+        if (pnp_mode && (firmware_i2c_again || firmware_i2c_wake)) start_firmware_i2c();
+        if (pnp_mode) wake_firmware_i2c();
+#endif
         if (!pnp_mode && legacy_i2c_retry) start_legacy_i2c();
         i2c_poll();
     }
@@ -211,6 +290,10 @@ void core_resume(void)
     npci = pci_scan(pcis, ARRAY_SIZE(pcis));
 #endif
     if (core_flags & CF_I2C) {
+#ifdef WIN9X
+        if (firmware_i2c_wake) wake_tries = 1;
+        firmware_i2c_wake = 0;                          /* they are closed already */
+#endif
         if (pnp_mode) start_firmware_i2c();
         else start_legacy_i2c();
     }

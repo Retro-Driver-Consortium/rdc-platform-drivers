@@ -127,7 +127,13 @@ Control:
         ret
 .fail:  stc
         ret
-.plain: bt eax, 0               ; return 1 -> carry set (fail)
+.plain: cmp dword [esp+28], 23h ; W32_DeviceIoControl: EAX = 0 or the Win32 error
+        jne .flag
+        mov [esp+28], eax
+        popad
+        clc
+        ret
+.flag:  bt eax, 0               ; return 1 -> carry set (fail)
         popad
         ret
 

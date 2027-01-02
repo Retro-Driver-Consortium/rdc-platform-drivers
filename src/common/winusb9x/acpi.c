@@ -461,6 +461,24 @@ int acpi_find_devices(const char *const *hids, struct acpi_dev *out, int max)
     return n;
 }
 
+/* Haswell firmware returns its id from a method: the id is looked for, not a Name. As a
+   string, or as a number that reads as it. */
+int acpi_names(const char *const *ids)
+{
+    const u8 *p, *end;
+    char id[9];
+    int i, j;
+    aml_load();
+    for (i = 0; i < acpi_naml; i++)
+        for (p = acpi_aml_tab[i], end = p + acpi_aml_len[i]; p < end; p++) {
+            if ((*p != 0x0D && *p != 0x0C) || !name_id(p, end, id)) continue;
+            /* a text ends where the id does */
+            if (*p == 0x0D && (p + 1 + strlen(id) >= end || p[1 + strlen(id)])) continue;
+            for (j = 0; ids[j]; j++) if (!strncmp(id, ids[j], 9)) return 1;
+        }
+    return 0;
+}
+
 /* the Device () named by the last segment of 'path': its body up to the end */
 static const u8 *find_dev(const char *path, const u8 **endp)
 {
@@ -796,6 +814,22 @@ static const u8 *aml_predicate(const u8 *p, const u8 *end, const char *scope, in
     return p;
 }
 
+/* Set while an Intel controller in ACPI mode is looked up (record 0011): a
+   region's base may then be a sum. For every other lookup such a term stays
+   unreadable, as it was. */
+static int region_sums, sums_met;             /* sums_met: one was left unread */
+void acpi_region_sums(int on) { region_sums = on; }
+
+/* A region's base or length: an argument, or the sum of two that is kept nowhere */
+static const u8 *region_arg(const u8 *p, const u8 *end, const char *scope)
+{
+    if (p < end && *p == 0x72 && !region_sums) sums_met = 1;
+    if (p == end || *p != 0x72 || !region_sums) return acpi_aml_arg(p, end, scope, 0);
+    p = acpi_aml_arg(p + 1, end, scope, 0);
+    if (p) p = acpi_aml_arg(p, end, scope, 0);
+    return p && p < end && !*p ? p + 1 : NULL;
+}
+
 /* 1 for a term, 0 at the end of the table, -1 if its namespace is incomplete. */
 static int aml_next_raw(struct aml_walk *w, struct aml_term *term)
 {
@@ -902,7 +936,7 @@ static int aml_next_raw(struct aml_walk *w, struct aml_term *term)
             p = acpi_aml_arg(p, end, scope, 0);
             term->end = p;
         }
-        while (args-- && p) p = acpi_aml_arg(p, end, scope, 0);
+        while (args-- && p) p = region_arg(p, end, scope);
         break;
     case 0x8A: case 0x8B: case 0x8C: case 0x8D: case 0x8F: case 0x5B13:
         args = term->op == 0x5B13 ? 3 : 2;
@@ -1227,7 +1261,7 @@ static int crs_store(const struct span *sp, int nsp, const char *buf, u32 idx, u
 static const u8 *tmpl_of(const u8 *b, const u8 *q, char *name)
 {
     const u8 *r;
-    for (r = q - 1; r > b + 5 && r + 512 > q; r--) {
+    for (r = q - 1; r >= b + 5 && r + 512 > q; r--) {
         u32 pl, sz;
         int k, m;
         const u8 *data;
@@ -1653,6 +1687,19 @@ int acpi_hid_i2c(struct acpi_hidi2c *out, int max)
     return n;
 }
 
+/* A controller that only the reading with sums finds, without _ADR and without a
+   fixed window: the kind the lookup of record 0011 is for. Leaves the sums on. */
+static int only_with_sums(const char *path)
+{
+    char hid[9];
+    u32 adr, base, len;
+    int bus0, r;
+    region_sums = 0;
+    r = acpi_i2c_path(path, hid, &adr, &bus0, &base, &len);
+    region_sums = 1;
+    return r && !acpi_i2c_path(path, hid, &adr, &bus0, &base, &len) && adr == 0xFFFFFFFFUL && !base;
+}
+
 #if PLAT_ACPI_IDENT_ENABLED
 int acpi_hid_i2c_discover_ident(struct acpi_hidi2c *out, int max, u32 (*rates)[4],
                               struct acpi_ident_node *nodes)
@@ -1661,13 +1708,16 @@ int acpi_hid_i2c_discover(struct acpi_hidi2c *out, int max, u32 (*rates)[4])
 #endif
 {
     u8 candidates[256] = {0};
-    int i, n = 0, tables_complete, inventory_complete;
+    int i, k, n = 0, first = 0, tables_complete, inventory_complete;
+    const u8 *found[16];
     aml_load();
     tables_complete = acpi_naml < (int)ARRAY_SIZE(acpi_aml_tab);
+    sums_met = 0;
     inventory_complete = hid_scope_index(candidates);
 #if PLAT_ACPI_IDENT_ENABLED
     if (nodes) memset(nodes, 0xff, max * sizeof(*nodes));
 #endif
+again:
     for (i = 0; i < acpi_naml && n < max; i++) {
         static struct aml_walk w;
         static struct aml_term term;
@@ -1678,6 +1728,8 @@ int acpi_hid_i2c_discover(struct acpi_hidi2c *out, int max, u32 (*rates)[4])
             const char *seg = acpi_aml_last_seg(term.path);
             int body_hid, scope_hid = 0, s, ns;
             if (term.op != 0x5B82 || !*seg) continue;
+            for (k = 0; k < first && found[k] != term.body; k++) ;
+            if (k < first) continue;
             body_hid = has_hidi2c(term.body, term.end, 1);
             if (!body_hid && !candidates[(u8)seg[0]]) continue;
             ns = acpi_unique_device(term.path, sp, ARRAY_SIZE(sp), &scope_hid, term.branch);
@@ -1695,6 +1747,8 @@ int acpi_hid_i2c_discover(struct acpi_hidi2c *out, int max, u32 (*rates)[4])
                 }
                 if (term.branch && !d->nresource) d->incomplete = 1;
             } else d->incomplete = 1;
+            if (region_sums && (d->incomplete || !d->nresource || !only_with_sums(d->resource[0].path))) continue;
+            if (n < (int)ARRAY_SIZE(found)) found[n] = term.body;
             hid_log(d);
 #if PLAT_ACPI_IDENT_ENABLED
             if (nodes && !d->incomplete && d->nresource) {
@@ -1705,6 +1759,14 @@ int acpi_hid_i2c_discover(struct acpi_hidi2c *out, int max, u32 (*rates)[4])
             n++;
         }
     }
+    /* A region with a sum for its base hides the rest of its Device. Only where one was
+       met the tables are read once more, for the devices on such controllers alone. */
+    if (!region_sums && sums_met && n <= (int)ARRAY_SIZE(found)) {
+        first = n;
+        region_sums = 1;
+        goto again;
+    }
+    region_sums = 0;
     if ((!tables_complete || !inventory_complete) && n < max) {
         memset(&out[n], 0, sizeof(out[n]));
         out[n++].incomplete = 1;
@@ -1986,16 +2048,17 @@ int acpi_find_adr(u32 adr, u32 *up, int n)
     return -1;
 }
 
-int acpi_i2c_path(const char *path, char *hid, u32 *adr, int *bus0, u32 *base, u32 *len)
+/* An absolute path with every segment padded to four characters; parent is
+   the dot before the last segment, NULL for a single segment. */
+int acpi_canonical_path(const char *path, char canonical[AML_PATH_SIZE], char **parent)
 {
-    char canonical[AML_PATH_SIZE], *out = canonical, *parent = NULL;
-    struct span sp[32];
-    struct aml_props v;
+    char *out = canonical;
+    *parent = NULL;
     /* A relative resource cannot be resolved without its declaring scope. */
     if (*path++ != '\\') return -1;
     while (*path) {
         int n = 0;
-        if (out + 5 > canonical + sizeof(canonical)) return -1;
+        if (out + 5 > canonical + AML_PATH_SIZE) return -1;
         while (*path && *path != '.') {
             if (n == 4 || !acpi_segch((u8)*path, n == 0)) return -1;
             *out++ = *path++;
@@ -2004,14 +2067,285 @@ int acpi_i2c_path(const char *path, char *hid, u32 *adr, int *bus0, u32 *base, u
         if (!n) return -1;
         while (n++ < 4) *out++ = '_';
         if (*path) {
-            parent = out;
+            *parent = out;
             *out++ = *path++;
             if (!*path) return -1;
         }
     }
     *out = 0;
+    return out == canonical ? -1 : 0;
+}
+
+/* The device's own statements: the next byte of a span, over child devices. */
+static const u8 *own_step(const u8 *p, const u8 *e)
+{
+    const u8 *child = dev_at(p, e);
+    return child ? child : p + 1;
+}
+
+static int sysmem_field(const char *name, u32 *v, int depth);
+
+/* Name (name, number), wherever the tables have it: 1 with its value, 0
+   without one, -1 when it is no 32-bit number or has two values */
+static int named_number(const char *name, u32 *v)
+{
+    int i, n, found = 0;
+    const u8 *p, *e;
+    u32 x;
+    for (i = 0; i < acpi_naml; i++)
+        for (p = acpi_aml_tab[i], e = p + acpi_aml_len[i]; p + 6 <= e; p++) {
+            if (p[0] != 0x08 || memcmp(p + 1, name, 4)) continue;
+            n = acpi_aml_const(p + 5, e, &x);
+            if (!n || (n == 9 && *(const u32 *)(p + 10)) || (found && x != *v)) return -1;
+            *v = x;
+            found = 1;
+        }
+    return found;
+}
+
+/* A region's base or length: a number, a Name that holds one, a field, or the
+   sum of two of these. The bytes used, 0 when it is none of these or does not fit 32 bits. */
+static int region_number(const u8 *p, const u8 *e, u32 *v, int depth)
+{
+    char s[5];
+    int i, n = acpi_aml_const(p, e, v);
+    u32 more;
+    if (n) return n == 9 && *(const u32 *)(p + 5) ? 0 : n;
+    if (p < e && *p == 0x72 && depth < 2) {             /* Add, its result kept nowhere */
+        if (!(n = region_number(p + 1, e, v, depth + 1)) ||
+            !(i = region_number(p + 1 + n, e, &more, depth + 1)) || e - p < n + i + 2 || p[1 + n + i] ||
+            *v > 0xFFFFFFFFUL - more) return 0;
+        *v += more;
+        return n + i + 2;
+    }
+    if (!(n = aml_name(p, e, s)) || depth >= 2) return 0;
+    i = named_number(s, v);
+    return i > 0 || (!i && !sysmem_field(s, v, depth + 1)) ? n : 0;
+}
+
+/* OperationRegion 'seg' at p: 1 with its bounds in SystemMemory, 0 when it is
+   something else, -1 when it cannot be used */
+static int region_term(const u8 *p, const u8 *e, const char *seg, u32 *base, u32 *len, int depth)
+{
+    char s[5];
+    int n;
+    if (e - p < 8 || p[0] != 0x5B || p[1] != 0x80 || !(n = aml_name(p + 2, e, s)) || memcmp(s, seg, 4)) return 0;
+    p += 2 + n;
+    if (p >= e || *p++) return -1;
+    if (!(n = region_number(p, e, base, depth)) || !region_number(p + n, e, len, depth)) return -1;
+    return 1;
+}
+
+/* the address of a whole 32-bit field at 'bit' of a region, when it lies inside */
+static int region_dword(u32 base, u32 len, u32 bit, u32 width, u32 *phys)
+{
+    u32 at = bit / 8;
+    if (width != 32 || (bit & 7) || !base || len < 4 || at > len - 4 || base > 0xFFFFFFFCUL - at) return -1;
+    *phys = base + at;
+    return 0;
+}
+
+/* The 32-bit SystemMemory field of this name. Wherever the tables declare the
+   name, or its region, they must mean the same place. */
+static int sysmem_field(const char *name, u32 *v, int depth)
+{
+    u32 bit, width, base, len, phys, seen = 0;
+    char region[5];
+    const u8 *p, *q;
+    u8 *map;
+    int i, j, r;
+    for (i = 0; i < acpi_naml; i++) {
+        const u8 *e = acpi_aml_tab[i] + acpi_aml_len[i];
+        for (p = acpi_aml_tab[i]; p + 8 < e; p++) {
+            if (p[0] != 0x5B || p[1] != 0x81 || field_bits(p, e, name, region, &bit, &width)) continue;
+            for (j = 0, r = 0; j < acpi_naml; j++) {
+                const u8 *te = acpi_aml_tab[j] + acpi_aml_len[j];
+                for (q = acpi_aml_tab[j]; q + 8 < te; q++) {
+                    int k = region_term(q, te, region, &base, &len, depth);
+                    if (!k) continue;
+                    if (k < 0 || region_dword(base, len, bit, width, &phys) || (seen && seen != phys)) return -1;
+                    seen = phys;
+                    r = 1;
+                }
+            }
+            if (!r) return -1;
+        }
+    }
+    /* a Name of the same four letters would be another object */
+    if (!seen || named_number(name, &bit) || (map = plat_mmio(seen, 4)) == NULL) return -1;
+    *v = *(volatile u32 *)map;
+    return 0;
+}
+
+/* the device's own method of this name: 1 with its body, 0 without one, -1 with two */
+static int own_method(const struct span *sp, int nsp, const char *name, struct span *body)
+{
+    const u8 *p, *e;
+    int i, k, n = 0;
+    for (i = 0; i < nsp; i++)
+        for (p = sp[i].b; p + 7 < sp[i].e; p = own_step(p, sp[i].e)) {
+            if (p[0] != 0x14 || (e = acpi_aml_pkg_end(p + 1, sp[i].e, &k)) == NULL || e - p < k + 6 ||
+                memcmp(p + 1 + k, name, 4)) continue;
+            if (n++) return -1;
+            body->b = p + k + 6;
+            body->e = e;
+        }
+    return n;
+}
+
+/* _CRS returns nothing but this buffer, alone or as the first of two joined
+   ones, and besides that only creates fields of it. */
+static int returns_buffer(const struct span *crs, const char *buf)
+{
+    int returned = 0, returns = 0, created = 0, uses = 0;
+    const u8 *p;
+    char s[5];
+    for (p = crs->b; p < crs->e; p++) {
+        returns += p[0] == 0xA4;
+        if (crs->e - p < 4) continue;
+        uses += !memcmp(p, buf, 4);
+        if (crs->e - p < 5) continue;
+        if (p[0] == 0xA4 && aml_name(p + 1 + (p[1] == 0x84), crs->e, s) && !memcmp(s, buf, 4)) returned++;
+        if (aml_create_field(p[0]) && aml_name(p + 1, crs->e, s) && !memcmp(s, buf, 4)) created++;
+    }
+    return returned && returned == returns && uses == returned + created;
+}
+
+/* The one value _CRS stores into the dword at byte 'idx' of buffer 'buf': a
+   number, or a whole 32-bit field of SystemMemory. 1 when no field covers the
+   dword, -1 when the device does anything else with it. */
+static int runtime_dword(const struct span *sp, int nsp, const struct span *crs, const char *buf, u32 idx, u32 *v)
+{
+    char s[5], fld[5], src[5], seen[5];
+    int i, a, n, created = 0, stores = 0, uses = 0;
+    const u8 *p;
+    u32 x, size;
+    for (i = 0; i < nsp; i++)
+        for (p = sp[i].b; p + 8 < sp[i].e; p = own_step(p, sp[i].e)) {
+            int bits = p[0] == 0x5B && p[1] == 0x13;
+            if ((!bits && !aml_create_field(p[0])) || !(n = aml_name(p + 1 + bits, sp[i].e, s)) ||
+                memcmp(s, buf, 4)) continue;
+            size = p[0] == 0x8A ? 4 : p[0] == 0x8B ? 2 : p[0] == 0x8C ? 1 : p[0] == 0x8F ? 8 : 0;
+            if (!size || !(a = acpi_aml_const(p + 1 + n, sp[i].e, &x)) || x > 0xFFFFUL ||
+                (a == 9 && *(const u32 *)(p + 1 + n + 5))) return -1;
+            if (x + size <= idx || x >= idx + 4) continue;
+            if (size != 4 || x != idx || created++ || !aml_name(p + 1 + n + a, sp[i].e, fld)) return -1;
+        }
+    if (!created) return 1;
+    for (p = crs->b; p + 6 <= crs->e; p++) {
+        if (p[0] != 0x70) continue;
+        memset(src, 0, sizeof(src));
+        if (!(a = acpi_aml_const(p + 1, crs->e, &x)) && !(a = aml_name(p + 1, crs->e, src))) continue;
+        if (!aml_name(p + 1 + a, crs->e, s) || memcmp(s, fld, 4)) continue;
+        if (stores++ && (memcmp(src, seen, 5) || (!src[0] && x != *v))) return -1;
+        memcpy(seen, src, 5);
+        if (!src[0]) *v = x;
+    }
+    /* the field is named where it is created and where it is stored to, nowhere else */
+    for (i = 0; i < nsp; i++)
+        for (p = sp[i].b; p + 4 <= sp[i].e; p = own_step(p, sp[i].e)) uses += !memcmp(p, fld, 4);
+    if (!stores || uses != stores + 1) return -1;
+    return seen[0] ? sysmem_field(seen, v, 0) : 0;
+}
+
+/* The field whose two low bits _PS0 clears: And (field, mask, field), or
+   LPD0 (RefOf (field)) as Haswell firmware has it */
+static int power_field(const struct span *ps0, char *field)
+{
+    const u8 *p, *e;
+    char s[5];
+    u32 mask;
+    int i, k, n, helpers = 0;
+    for (p = ps0->b; p + 9 <= ps0->e; p++) {
+        if (p[0] == 0x7B && (n = aml_name(p + 1, ps0->e, field)) != 0)
+            return (k = acpi_aml_const(p + 1 + n, ps0->e, &mask)) != 0 && !(mask & 3) &&
+                   aml_name(p + 1 + n + k, ps0->e, s) && !memcmp(s, field, 4) ? 0 : -1;
+        if (!(n = aml_name(p, ps0->e, s)) || memcmp(s, "LPD0", 4)) continue;
+        if (ps0->e - p <= n || p[n] != 0x71 || !aml_name(p + n + 1, ps0->e, field)) return -1;
+        for (i = 0; i < acpi_naml; i++)
+            for (p = acpi_aml_tab[i]; p + 7 < acpi_aml_tab[i] + acpi_aml_len[i]; p++) {
+                if (p[0] != 0x14 || (e = acpi_aml_pkg_end(p + 1, acpi_aml_tab[i] + acpi_aml_len[i], &k)) == NULL ||
+                    e - p < k + 6 || memcmp(p + 1 + k, "LPD0", 4)) continue;
+                /* And (DerefOf (Arg0), 0xFFFFFFFC, Arg0), or Store (And (.., ..), Arg0) */
+                if (helpers++ || (!acpi_aml_holds(p + k + 6, e, "\x7B\x83\x68\x0C\xFC\xFF\xFF\xFF\x68", 9) &&
+                                  !acpi_aml_holds(p + k + 6, e, "\x70\x7B\x83\x68\x0C\xFC\xFF\xFF\xFF\x00\x68", 11))) return -1;
+            }
+        return helpers ? 0 : -1;
+    }
+    return -1;
+}
+
+/* The address of that field, when it and its region are the device's own; 0 without one. */
+static u32 own_power(const struct span *sp, int nsp)
+{
+    u32 bit = 0, width = 0, base, len, phys = 0;
+    struct span ps0;
+    char field[5], region[5], s[5];
+    const u8 *p;
+    int i, k, fields = 0, regions = 0;
+    if (own_method(sp, nsp, "_PS0", &ps0) != 1 || power_field(&ps0, field)) return 0;
+    for (i = 0; i < nsp; i++)
+        for (p = sp[i].b; p + 8 < sp[i].e; p = own_step(p, sp[i].e)) {
+            u32 b, w;
+            if (p[0] != 0x5B || p[1] != 0x81 || field_bits(p, sp[i].e, field, s, &b, &w)) continue;
+            if (fields++) return 0;
+            memcpy(region, s, 5);
+            bit = b;
+            width = w;
+        }
+    if (!fields) return 0;
+    for (i = 0; i < nsp; i++)
+        for (p = sp[i].b; p + 8 < sp[i].e; p = own_step(p, sp[i].e)) {
+            k = region_term(p, sp[i].e, region, &base, &len, 0);
+            if (!k) continue;
+            if (k < 0 || regions++ || region_dword(base, len, bit, width, &phys)) return 0;
+        }
+    return regions ? phys : 0;
+}
+
+int acpi_i2c_runtime(const char *path, char *hid, int (*listed)(const char *), u32 *base, u32 *len, u32 *power)
+{
+    char canonical[AML_PATH_SIZE], *parent, buf[5];
+    struct span sp[8], crs, body;
+    const u8 *p, *data;
+    u32 at;
+    int i, nsp, r;
+    *base = *len = *power = 0;
+    if (acpi_canonical_path(path, canonical, &parent)) return -1;
     aml_load();
-    if (out == canonical || acpi_naml == (int)ARRAY_SIZE(acpi_aml_tab)) return -1;
+    if (acpi_naml == (int)ARRAY_SIZE(acpi_aml_tab)) return -1;
+    nsp = acpi_unique_device(canonical, sp, ARRAY_SIZE(sp), NULL, NULL);
+    if (!nsp || own_method(sp, nsp, "_CRS", &crs) != 1) return -1;
+    /* Haswell firmware can answer _HID by a method: then _CID names the kind */
+    for (i = 0; i < nsp && !hid[0] && own_method(sp, nsp, "_HID", &body) == 1; i++)
+        for (p = sp[i].b; p + 8 < sp[i].e && !hid[0]; p = own_step(p, sp[i].e))
+            if (p[0] == 0x08 && !memcmp(p + 1, "_CID", 4)) name_id(p + 5, sp[i].e, hid);
+    if (!listed(hid)) return -2;
+    for (i = 0; i < nsp; i++)
+        for (p = sp[i].b; p + 12 <= sp[i].e; p = own_step(p, sp[i].e)) {
+            if (p[0] != 0x86 || p[1] != 0x09 || p[2] != 0x00 || p[3] > 1) continue;
+            data = tmpl_of(sp[i].b, p, buf);
+            if (!data || !returns_buffer(&crs, buf)) continue;
+            /* the first window; an address in the bytes is the caller's to judge */
+            at = (u32)(p - data);
+            if (*(const u32 *)(p + 4) || runtime_dword(sp, nsp, &crs, buf, at + 4, base)) return -1;
+            *len = *(const u32 *)(p + 8);
+            r = runtime_dword(sp, nsp, &crs, buf, at + 8, len);
+            if (r < 0 || !*len) return -1;
+            *power = own_power(sp, nsp);
+            return 0;
+        }
+    return -1;
+}
+
+int acpi_i2c_path(const char *path, char *hid, u32 *adr, int *bus0, u32 *base, u32 *len)
+{
+    char canonical[AML_PATH_SIZE], *parent;
+    struct span sp[32];
+    struct aml_props v;
+    if (acpi_canonical_path(path, canonical, &parent)) return -1;
+    aml_load();
+    if (acpi_naml == (int)ARRAY_SIZE(acpi_aml_tab)) return -1;
     if (!acpi_unique_device(canonical, sp, ARRAY_SIZE(sp), NULL, NULL) ||
         !acpi_read_namespace_props(canonical, &v, 0, NULL, NULL)) return -1;
 

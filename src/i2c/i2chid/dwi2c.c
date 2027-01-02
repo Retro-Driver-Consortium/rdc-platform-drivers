@@ -68,6 +68,7 @@ struct i2cbus {
     u32 owner, len;
     u8 live, remaps, psat_remaps, transferring, revoked, fallback_complete;
     u8 timing, unavailable;
+    u32 counts[2];                      /* what the SCL registers held after bus_init() */
 };
 
 static struct i2cbus buses[MAXBUS];
@@ -320,6 +321,8 @@ static int bus_init(struct i2cbus *c, u32 phys, int gen, u32 mhz)
     wr(c, IC_INTR_MASK, 0);
     wr(c, IC_RX_TL, 0);
     wr(c, IC_TX_TL, 0);
+    c->counts[0] = rd(c, IC_SS_HCNT);
+    c->counts[1] = rd(c, IC_FS_HCNT);
     c->tar = -1;
     return 0;
 }
@@ -464,20 +467,67 @@ static int overlap(u32 a, u32 an, u32 b, u32 bn)
     return a <= b ? b - a < an : a - b < bn;
 }
 
+static u32 bar_raw(const struct pcidev *p, int bar)
+{
+    return (pci_rd32(p->bus, p->dev, p->fn, 0x0C) >> 16) & 0x7F ?
+           pci_rd32(p->bus, p->dev, p->fn, 0x10 + bar * 4) : p->bar[bar];
+}
+
+/* BARs that were seen in a page of a controller of the firmware. After a wake a BAR can be
+   unset for a time: the page is free again only when this BAR is seen elsewhere. */
+static struct { u32 page, bdf; int bar; } over[MAXBUS];
+static int nover;                               /* more than it holds: every page counts as taken */
+
+static void note_over(u32 page, const struct pcidev *p, int bar)
+{
+    int i;
+    for (i = 0; i < nover && i < (int)ARRAY_SIZE(over); i++)
+        if (over[i].page == page && over[i].bdf == PCI_BDF(p) && over[i].bar == bar) return;
+    if (i < (int)ARRAY_SIZE(over)) {
+        over[i].page = page;
+        over[i].bdf = PCI_BDF(p);
+        over[i].bar = bar;
+    }
+    nover = i + 1;
+}
+
+/* Follows a scan into the inventory. */
+static int held_over(u32 page)
+{
+    int i = 0, j;
+    if (nover > (int)ARRAY_SIZE(over)) return 1;
+    while (i < nover) {
+        u32 raw;
+        if (over[i].page != page) {
+            i++;
+            continue;
+        }
+        for (j = 0; j < ninventory && PCI_BDF(&inventory[j]) != over[i].bdf; j++) ;
+        if (j == ninventory) return 1;
+        raw = bar_raw(&inventory[j], over[i].bar);
+        if (raw == 0xFFFFFFFFUL || (!(raw & ~15UL) &&
+            ((raw & 6) != 4 || !bar_raw(&inventory[j], over[i].bar + 1)))) return 1;
+        over[i] = over[--nover];
+    }
+    return 0;
+}
+
 /* BAR sizing requires writing PCI configuration. With decode left alone,
    the address alignment gives an upper bound on the size of an assigned
    BAR. Treat a possibly intersecting window as conflicting. */
 static int independent(u32 base, u32 len, u32 owner)
 {
-    int i, j;
+    int i, j, bar;
     if (ninventory < 0) ninventory = pci_scan(inventory, ARRAY_SIZE(inventory));
     if (ninventory <= 0 || ninventory >= (int)ARRAY_SIZE(inventory)) return 0;
+    if (owner == I2C_OWN_NONE && held_over(base)) return 0;
     for (i = 0; i < ninventory; i++) {
         const struct pcidev *p = &inventory[i];
         if (!i2c_pci_class(p) || PCI_BDF(p) == owner) continue;
         for (j = 0; j < 6; j++) {
             u32 raw = p->bar[j], lo = raw & ~15UL, hi = 0;
             int primary = j == 0;
+            bar = j;
             if (!raw && !primary) continue; /* optional BAR, absent or unprogrammed */
             if (raw & 1) {
                 if (primary || raw == 0xFFFFFFFFUL) return 0;
@@ -492,11 +542,66 @@ static int independent(u32 base, u32 len, u32 owner)
                 if (owner == I2C_OWN_NONE) return 0;
                 continue;
             }
-            if (!hi && overlap(base, len, lo, lo & (0UL - lo))) return 0;
+            if (!hi && overlap(base, len, lo, lo & (0UL - lo))) {
+                if (owner == I2C_OWN_NONE) note_over(base, p, bar);
+                return 0;
+            }
         }
     }
     return 1;
 }
+
+#if defined(WIN9X) || defined(I2C_BOOT_WINDOW)  /* the second: a host test */
+#undef I2C_BOOT_WINDOW
+#define I2C_BOOT_WINDOW
+int plat_i2c_off(const char *hid, u32 uid);
+int plat_i2c_window(u32 base, u32 len, int power);         /* pnpboot.c */
+
+/* No function has a memory BAR that begins in this page. The inventory has the BARs of header
+   type 0 alone. */
+static int page_free(u32 page)
+{
+    int i, j, bar;
+    if (held_over(page)) return 0;
+    for (i = 0; i < ninventory; i++) {
+        const struct pcidev *p = &inventory[i];
+        int type = (int)(pci_rd32(p->bus, p->dev, p->fn, 0x0C) >> 16) & 0x7F, n = type ? type == 1 ? 2 : 1 : 6;
+        for (j = 0; j < n; j++) {
+            u32 raw = type ? pci_rd32(p->bus, p->dev, p->fn, 0x10 + j * 4) : p->bar[j];
+            u32 lo = raw & ~15UL, hi = 0;
+            bar = j;
+            if (raw & 1) continue;
+            if ((raw & 6) == 4) {
+                if (++j == n) return 0;
+                hi = type ? pci_rd32(p->bus, p->dev, p->fn, 0x10 + j * 4) : p->bar[j];
+            }
+            if (!hi && lo >= page && lo - page < 0x1000) {
+                note_over(page, p, bar);
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* A controller of record 0011 in a VxD loaded at the start of Windows. One that Windows
+   started is used as in any other load; else its registers and the page of its power
+   register have to be nobody else's. */
+static int window_free(const char *path, u32 base, u32 len, u32 power)
+{
+    char hid[9] = "";
+    u32 at, uid = 0, none;
+    int answer = plat_i2c_window(base, len, 0);
+    if (answer < 2) return answer;
+    acpi_dev_info(path, hid, &uid, &none, 0);
+    if (plat_i2c_off(hid, uid)) return 0;
+    if (len > 0x10000) return 0;                                /* no controller has as much */
+    ninventory = pci_scan(inventory, ARRAY_SIZE(inventory));    /* the BARs as they are now */
+    if (ninventory <= 0 || ninventory >= (int)ARRAY_SIZE(inventory)) return 0;
+    for (at = 0; at < len; at += 0x1000) if (!page_free(base + at)) return 0;
+    return !power || (plat_i2c_window(power & ~0xFFFUL, 0x1000, 1) == 2 && page_free(power & ~0xFFFUL));
+}
+#endif
 
 static u32 owner_bar(const struct pcidev *p)
 {
@@ -506,15 +611,155 @@ static u32 owner_bar(const struct pcidev *p)
     return base;
 }
 
-static u32 resolve(const char *path, u32 *base, u32 *len, int *gen)
+/* Intel controllers in ACPI mode whose address _CRS fills in (record 0011).
+   Each path is answered once, a refusal too, so that the firmware's memory is
+   mapped once. */
+#define I2C_OWN_PATH 0xFFFFFFFBUL               /* inside resolve alone: the path cannot be read */
+static struct runtime_window {
+    char path[64];
+    u32 base, len, power;                       /* base 0: refused, by a check or by the hardware */
+    s8 gen;
+    u8 started;
+} runtimes[MAXBUS];
+static int nruntimes;
+
+static int intel_acpi_id(const char *hid)
+{
+    /* named as ACPI ids by a public source; the other numbers of acpi_lpss are PCI ids */
+    static const char *const ids[] = {
+        "80860F41", "808622C1", "INT33C2", "INT33C3", "INT3432", "INT3433", "INT3446", "INT3447", "80865AAC"
+    };
+    int i;
+    for (i = 0; i < (int)ARRAY_SIZE(ids); i++) if (!strncmp(hid, ids[i], 9)) return 1;
+    return 0;
+}
+
+/* The end of memory below 4 GB: TOLUD of a Core-family host bridge (Sandy
+   Bridge and later, recognized as in pci.c), else the lowest memory BAR in
+   use. 0 when nothing tells. Follows a scan into the inventory. */
+static u32 memory_end_now(void)
+{
+    u32 mch = pci_rd32(0, 0, 0, 0x48), end;
+    int i, j;
+    if ((pci_rd32(0, 0, 0, 0) & 0xFFFF) == 0x8086 && (pci_rd32(0, 0, 0, 8) >> 24) == 6 && (mch & 1) &&
+        (mch & 0xFFFF8000UL) >= 0xFE000000UL && !pci_rd32(0, 0, 0, 0x4C)) {
+        end = pci_rd32(0, 0, 0, 0xBC) & 0xFFF00000UL;
+        if (end >= 0x10000000UL && end < 0xF0000000UL) return end;
+    }
+    end = 0;
+    for (i = 0; i < ninventory; i++) {
+        const struct pcidev *p = &inventory[i];
+        if (!(pci_rd16(p->bus, p->dev, p->fn, 4) & 2)) continue;
+        for (j = 0; j < 6; j++) {
+            u32 raw = p->bar[j], lo = raw & ~15UL, hi = 0;
+            if (raw & 1) continue;
+            if ((raw & 6) == 4) hi = ++j < 6 ? p->bar[j] : 1;
+            if (!hi && lo >= 0x10000000UL && (!end || lo < end)) end = lo;
+        }
+    }
+    return end;
+}
+
+/* Memory stays as it is, but after a wake the BARs can be away: the lowest answer so far. */
+static u32 ram_end;
+
+static u32 memory_end(void)
+{
+    u32 end = memory_end_now();
+    if (end && (!ram_end || end < ram_end)) ram_end = end;
+    return ram_end;
+}
+
+static int runtime_page(u32 base, u32 len)
+{
+    u32 end;
+    if ((base & 0xFFF) || len < 0x1000 || len > 0x10000UL || base > 0xFFFFFFFFUL - (len - 1) ||
+        !independent(base, len, I2C_OWN_NONE)) return 0;
+    end = memory_end();
+    return end && base >= end;
+}
+
+static struct runtime_window *runtime_window(const char *path, char *hid)
+{
+    struct runtime_window *w;
+    int i, r, taken = 0;
+    char name[64], *parent;
+    if (acpi_canonical_path(path, name, &parent)) return NULL;
+    for (i = 0; i < nruntimes; i++) if (!strncmp(runtimes[i].path, name, sizeof(name))) return &runtimes[i];
+    if (nruntimes == MAXBUS || (hid[0] && !intel_acpi_id(hid))) return NULL;
+    w = &runtimes[nruntimes];
+    memset(w, 0, sizeof(*w));
+    r = acpi_i2c_runtime(path, hid, intel_acpi_id, &w->base, &w->len, &w->power);
+    if (r == -2 || (r && !intel_acpi_id(hid))) return NULL; /* no place for what is not one of them */
+    nruntimes++;
+    strcpy(w->path, name);
+    if (r) w->base = 0;
+    /* two devices at one address: the second is not believed */
+    for (i = 0; w->base && i < nruntimes - 1; i++)
+        taken |= runtimes[i].base && overlap(w->base, w->len, runtimes[i].base, runtimes[i].len);
+    if (!w->base || taken || !runtime_page(w->base, w->len)) {
+        DBG("i2c: %s: no usable register address from _CRS\n", path);
+        w->base = 0;
+        return w;
+    }
+    w->gen = (s8)acpi_lpss(hid);
+    /* the power control register in the mirror of the PCI configuration, and nothing else */
+    if ((w->power & 0xFFF) != 0x84 || overlap(w->base, w->len, w->power & ~0xFFFUL, 0x1000)) w->power = 0;
+    return w;
+}
+
+/* D0 as _PS0 does it. Left alone unless it reads as a PCI power control
+   register: bits 2, 4 to 7 and 16 to 31 are 0. Bit 15 is cleared by writing 1:
+   it is written as 0. The page is checked again, as a BAR may have moved. */
+static void runtime_power(struct i2cbus *c, u32 phys)
+{
+    u8 *p;
+    u32 v;
+    int i;
+    ninventory = -1;                            /* the BARs as they are now */
+    if (!phys || !runtime_page(phys & ~0xFFFUL, 0x1000)) return;
+    for (i = 0; i < MAXBUS; i++)                /* nor a page with another controller in it */
+        if ((owned[i].r && overlap(phys & ~0xFFFUL, 0x1000, owned[i].phys, owned[i].len)) ||
+            (runtimes[i].base && overlap(phys & ~0xFFFUL, 0x1000, runtimes[i].base, runtimes[i].len))) return;
+    if ((p = legacy_psat(c, phys)) == NULL) return;
+    v = RD32(p);
+    if ((v & 0xFFFF00F4UL) || !(v & 3)) return;
+    WR32(p, v & ~0x8003UL);
+    mdelay(10);
+}
+
+/* A DesignWare I2C controller, once the private reset that holds it is
+   released. Nothing else is written before it has shown its component type. */
+static int runtime_controller(struct i2cbus *c, int gen)
+{
+    u32 type = rd(c, IC_COMP_TYPE), at = gen ? LPSS8_RESETS : LPSS_RESETS, off = gen ? 3 : 7;
+    if (type == DW_TYPE) return 1;
+    if (type || rd(c, IC_COMP_VERSION) || rd(c, IC_COMP_PARAM1)) return 0;
+    WR32(c->r + at, off);
+    udelay(100);
+    return rd(c, IC_COMP_TYPE) == DW_TYPE;
+}
+
+static int runtime_open(const struct runtime_window *w)
+{
+    int i;
+    for (i = 0; i < MAXBUS; i++) if (w->started && owned[i].live && owned[i].phys == w->base) return 1;
+    return 0;
+}
+
+static int resolved_intel;                      /* the last path was of record 0011 */
+static u32 resolve_path(const char *path, u32 *base, u32 *len, int *gen, struct runtime_window **late, int sums)
 {
     char hid[9];
     const char *seg;
     struct pcidev p;
     u32 adr, phys;
     int bus0, devfn = -1;
+    *late = NULL;
+    resolved_intel = 0;
     if (!i2c_busy) ninventory = -1;
-    if (acpi_i2c_path(path, hid, &adr, &bus0, base, len)) return I2C_OWN_UNKNOWN;
+    if (acpi_i2c_path(path, hid, &adr, &bus0, base, len)) return I2C_OWN_PATH;
+    if (sums && (adr != 0xFFFFFFFFUL || *base)) return I2C_OWN_UNKNOWN;     /* as without the sum */
     if (adr != 0xFFFFFFFFUL) {
         if (!bus0 || (adr >> 16) >= 32 || (adr & 0xFFFF) >= 8) return I2C_OWN_UNKNOWN;
         devfn = (int)(((adr >> 16) << 3) | (adr & 7));
@@ -537,17 +782,40 @@ static u32 resolve(const char *path, u32 *base, u32 *len, int *gen)
            be the controller itself: do not fall back to its ACPI window */
         if (p.vendor == 0x8086 && p.cls == 0x11 && p.sub == 0x80) return I2C_OWN_UNKNOWN;
     }
+    if (adr == 0xFFFFFFFFUL && !*base && (*late = runtime_window(path, hid)) != NULL) {
+        resolved_intel = 1;
+        *base = (*late)->base;
+        *len = (*late)->len;
+        *gen = (*late)->gen;
+        if (!*base || runtime_page(*base, *len)) return *base ? I2C_OWN_NONE : I2C_OWN_UNKNOWN;
+        if (!runtime_open(*late)) (*late)->base = 0;
+        return I2C_OWN_UNKNOWN;
+    }
+    if (sums) return I2C_OWN_UNKNOWN;
+    resolved_intel = intel_acpi_id(hid);
     *gen = acpi_lpss(hid);
     if (adr != 0xFFFFFFFFUL || *gen < 0 || !*base || (*base & 0xFFF) ||
         *len < 0x1000 || *base > 0xFFFFFFFFUL - (*len - 1)) return I2C_OWN_UNKNOWN;
     return independent(*base, *len, I2C_OWN_NONE) ? I2C_OWN_NONE : I2C_OWN_UNKNOWN;
 }
 
+static u32 resolve(const char *path, u32 *base, u32 *len, int *gen, struct runtime_window **late)
+{
+    u32 owner = resolve_path(path, base, len, gen, late, 0);
+    if (owner != I2C_OWN_PATH) return owner;
+    /* the device cannot be read: Haswell firmware has a region whose base is a sum */
+    acpi_region_sums(1);
+    owner = resolve_path(path, base, len, gen, late, 1);
+    acpi_region_sums(0);
+    return owner == I2C_OWN_NONE ? owner : I2C_OWN_UNKNOWN;
+}
+
 void i2c_resolve(const char *path, u32 *owner)
 {
+    struct runtime_window *late;
     u32 base, len;
     int gen;
-    *owner = resolve(path, &base, &len, &gen);
+    *owner = resolve(path, &base, &len, &gen, &late);
 }
 
 /* Reserve a stable slot and cache its mapping even if init fails. Prefer
@@ -706,17 +974,40 @@ static struct i2cbus *legacy_bus_get(const char *acpipath, int open)
 
 struct i2cbus *i2c_bus_get(const char *path)
 {
+    struct runtime_window *late;
     struct i2cbus *c;
     u32 base, len, psat;
-    int gen;
+    int gen, i;
     u8 *p;
     if (!owner_mode) return legacy_bus_get(path, 1);
     /* PCI opens require the refreshed function supplied by the caller. */
-    if (resolve(path, &base, &len, &gen) != I2C_OWN_NONE) return NULL;
+    if (resolve(path, &base, &len, &gen, &late) != I2C_OWN_NONE) return NULL;
+#ifdef I2C_BOOT_WINDOW
+    /* without the page of its power register a controller is not used either */
+    if (resolved_intel && !window_free(path, base, len, late ? late->power : 0)) return NULL;
+#endif
     c = owner_slot(I2C_OWN_NONE, base, len);
+    /* a live bus there that this path did not start is another device's */
+    if (late && (!c || (c->live && !late->started))) {
+        late->base = 0;
+        return NULL;
+    }
+    for (i = 0; c && !late && i < nruntimes; i++) {
+        if (!runtimes[i].started || runtimes[i].base != base) continue;
+        if (c->live) return NULL;               /* and the other way round */
+        runtimes[i].started = 0;
+    }
     if (!c || c->live) return c;
+    if (late) {
+        runtime_power(c, late->power);
+        if (!runtime_controller(c, gen)) {
+            kprintf("i2c: %s (%08lx): no controller answers\n", path, base);
+            late->base = 0;
+            return NULL;
+        }
+    }
     /* The legacy AML field lookup can bind a region outside this device. */
-    if (gen != 3 && !acpi_dev_field(path, "PSAT", &psat) && !(psat & 3) &&
+    if (!late && gen != 3 && !acpi_dev_field(path, "PSAT", &psat) && !(psat & 3) &&
         psat >= base && psat - base <= len - 4) {
         u32 offset = psat - base;
         p = offset <= 0x1000 - 4 ? c->r + offset : plat_mmio(psat, 4);
@@ -726,9 +1017,35 @@ struct i2cbus *i2c_bus_get(const char *path)
         }
     }
     c->bdf = 0xFFFF;
-    if (bus_init(c, base, gen, 0)) return NULL;
+    if (bus_init(c, base, gen, 0)) {
+        if (late) late->base = 0;
+        return NULL;
+    }
+    if (late) late->started = 1;
     c->live = 1;
     return c;
+}
+
+/* After a wake: does each open controller of the firmware still answer, with its settings? */
+int i2c_firmware_intact(void)
+{
+    int i;
+    for (i = 0; i < MAXBUS; i++) {
+        struct i2cbus *c = &owned[i];
+        if (c->live && c->owner == I2C_OWN_NONE &&
+            (rd(c, IC_COMP_TYPE) != DW_TYPE || rd(c, IC_SS_HCNT) != c->counts[0] ||
+             rd(c, IC_FS_HCNT) != c->counts[1])) return 0;
+    }
+    return 1;
+}
+
+/* A controller that was given up is looked for again, from its tables on. */
+void i2c_firmware_fresh(void)
+{
+    int i, n = 0;
+    for (i = 0; i < nruntimes; i++) if (runtimes[i].base) runtimes[n++] = runtimes[i];
+    nruntimes = n;
+    ninventory = -1;                            /* and the BARs are read again */
 }
 
 /* The host publishes these controllers after its normal start path. */
@@ -762,15 +1079,20 @@ struct i2cbus *i2c_bus_live(u32 owner, u32 key)
 
 int i2c_bus_lookup(const char *path, u32 bdf, u32 *owner, u32 *key)
 {
+    struct runtime_window *late;
     u32 base, len;
-    int gen;
+    int gen, i;
     if (!path) {
         if (bdf > 0xFFFFUL) return 0;
         *owner = *key = bdf;
     } else if (owner_mode) {
-        *owner = resolve(path, &base, &len, &gen);
+        *owner = resolve(path, &base, &len, &gen, &late);
         if (*owner == I2C_OWN_UNKNOWN) return 0;
         *key = *owner == I2C_OWN_NONE ? base : *owner;
+        /* the bus of the path that started it, not of another path with that address */
+        if (late && !late->started) return 0;
+        for (i = 0; *owner == I2C_OWN_NONE && !late && i < nruntimes; i++)
+            if (runtimes[i].started && runtimes[i].base == base) return 0;
     } else {
         struct i2cbus *bus = legacy_bus_get(path, 0);
         if (!bus) return 0;

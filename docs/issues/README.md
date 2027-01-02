@@ -11,3 +11,6 @@ on what, and what is known of the cause.
 - [06 NT keyboard and pointer ports took class connections from user mode](06-port-requests-from-user-mode.md)
 - [07 PLATINST can leave a startup entry for a missing WIN4G.VXD](07-platinst-win4g-dangling-entry.md)
 - [08 PLATUNIN can delete WIN4G.VXD and keep its startup entry](08-platunin-win4g-kept-entry.md)
+- [09 An I2C controller disabled in Device Manager goes on working on 95 to ME](09-i2c-disabled-in-device-manager.md)
+- [10 WIN4G.VXD in free/ is older than its source](10-win4g-image-older-than-its-source.md)
+- [11 Vista x64 is not tested with the Touch Host Controller](11-vista-x64-touch-host-controller.md)

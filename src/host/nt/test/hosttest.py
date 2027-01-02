@@ -56,8 +56,10 @@ tests = [
     ("tamlreal", ["test/host/tamlreal.c"], ["/TP", "-DNULL=0"]),
     ("ti2cmap", ["test/host/ti2cmap.c", "src/i2c_result.c"], ["/WX"]),
     ("ti2cbus", ["test/host/ti2cbus.c", os.path.join(root, "include", "i2c", "nt", "i2copen.c")], ["/FIplatimg.h"]),
+    ("tthc", ["test/host/tthc.c"], ["/WX"]),
     ("ti2cpm", ["test/host/i2c_test_power.c"], []),
     ("ti2cstart", ["test/host/i2c_test_start.c"], []),
+    ("ti2cthc", ["test/host/ti2cthc.c"], []),
     ("ti2cown", ["test/host/ti2cown.c", "src/aml.c"], ["/TP", "-DNULL=0"]),
     ("ti2cown_identity", ["test/host/ti2cown.c", "src/aml.c"],
      ["/TP", "-DNULL=0", "-DPLAT_NT_ACPI_IDENTITY"]),
@@ -162,13 +164,15 @@ dw_pci += re.findall(r"^DW_OLD\(([A-F0-9]{4})\)", dw_matches, re.M)
 dw_acpi = re.findall(r"^DW_ACPI\(([A-Z0-9]+),", dw_matches, re.M)
 dw_ids = {"ACPI\\" + value for value in dw_acpi}
 dw_ids.update(r"PCI\VEN_8086&DEV_" + value for value in dw_pci)
+thc_ids = {r"PCI\VEN_8086&DEV_" + value for value in re.findall(r"^THC_PCI\(([A-F0-9]{4})\)", dw_matches, re.M)}
 for name, expected in (("PLATI2C", dw_ids),):
     with open(os.path.join(host_dir, "inf", name + ".INF"), "rb") as source:
         inf = source.read()
     models = re.findall(r"^\[PLAT(?:\.NTamd64)?\]\n([^[]+)", inf.decode("ascii").replace("\r\n", "\n"), re.M)
-    correct = len(models) == 2 and all(
-        sorted(re.findall("^%Device.Desc%=Install,(.+)$", section, re.M)) == sorted(expected)
-        for section in models
+    # the Touch Host Controller ids stand in the amd64 models alone
+    correct = len(models) == 2 and len(thc_ids) == 10 and all(
+        sorted(re.findall("^%Device.Desc%=Install,(.+)$", section, re.M)) == sorted(ids)
+        for section, ids in zip(models, (expected, expected | thc_ids))
     )
     step(name + " INF IDs", correct and b"DriverVer=@DRIVER_VER@\r\n" in inf and
          b"\n" not in inf.replace(b"\r\n", b""))
@@ -278,6 +282,8 @@ for name, source, opts in (
     ("trefdriver", "trefdriver.c", ["-DUSB_WDM", "-D_NTSYSTEM_", "-DTEST_NT_REF_DRIVER",
                                      "-I", host_dir]),
     ("twdm", "twdm.c", ["-DUSB_WDM", "-DPLAT_NT_ACPI_IDENTITY", "-I", stage_src, "-I", os.path.join(stage_src, "wdm")]),
+    ("twdm_thc", "twdm.c", ["-DUSB_WDM", "-DPLAT_NT_ACPI_IDENTITY", "-DPLAT_THC", "-I", stage_src,
+                            "-I", os.path.join(stage_src, "wdm")]),
     ("twdm_late", "twdm.c", ["-DUSB_WDM", "-DPLAT_NT_ACPI_IDENTITY", "-DPLAT_HIDI_WDM", "-I", stage_src,
                              "-I", os.path.join(stage_src, "wdm")]),
     ("tentry_null", "tentry.c", ["-DTEST_NULL_POLL"]),
@@ -291,7 +297,7 @@ for name, source, opts in (
         opts += ["-DPLAT_NT_ACPI_IDENTITY"]
     env = kernel_env()
     env["LIB"] = os.path.join(vc98, "Lib")
-    if name in ("twdm", "twdm_late", "tboot_rel"):
+    if name in ("twdm", "twdm_thc", "twdm_late", "tboot_rel"):
         image_name = "platrel" if name == "tboot_rel" else "plati2c"
         image = next(image for image in nt_build.IMAGES if image.name == image_name)
         version_dir = os.path.join(build_dir, name)
@@ -323,9 +329,9 @@ for name, source, opts in (
         sources.append(os.path.join(root, "include", "test", "i2c_logical_tables.c"))
     elif name == "trefdriver":
         sources = [os.path.join(stage_root, "test", "host", source), os.path.join(host_dir, "ntos.c")]
-    elif name not in ("twdm", "twdm_late"):
+    elif name not in ("twdm", "twdm_thc", "twdm_late"):
         opts += ["/Fo" + os.path.join(build_dir, name + ".obj")]
-    if name in ("twdm", "twdm_late"):
+    if name in ("twdm", "twdm_thc", "twdm_late"):
         # The legacy kit fixture already includes ntddk.h via ntdrv.h.
         opts += ["-DPLAT_I2C_NT_FIXTURE"] + nt_build.include_flags(build_dir)
         for module in ("platclaim", "gpio"):

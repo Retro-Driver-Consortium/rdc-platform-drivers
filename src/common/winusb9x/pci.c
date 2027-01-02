@@ -7,20 +7,24 @@ static u32 cfgaddr(int bus, int dev, int fn, int off)
     return 0x80000000UL | ((u32)bus << 16) | ((u32)dev << 11) | ((u32)fn << 8) | (off & 0xFC);
 }
 
+/* A timer or an interrupt of ours can come between the two accesses of another driver, or of
+   Windows: the address that it has written is put back as it was. */
 plat_u32 PLAT_CALL pci_rd32(int bus, int dev, int fn, int off)
 {
-    u32 f = irq_save(), v;
+    u32 f = irq_save(), at = inl(0xCF8), v;
     outl(0xCF8, cfgaddr(bus, dev, fn, off));
     v = inl(0xCFC);
+    outl(0xCF8, at);
     irq_restore(f);
     return v;
 }
 
 void pci_wr32(int bus, int dev, int fn, int off, u32 v)
 {
-    u32 f = irq_save();
+    u32 f = irq_save(), at = inl(0xCF8);
     outl(0xCF8, cfgaddr(bus, dev, fn, off));
     outl(0xCFC, v);
+    outl(0xCF8, at);
     irq_restore(f);
 }
 
@@ -36,17 +40,19 @@ plat_u8 PLAT_CALL pci_rd8(int bus, int dev, int fn, int off)
 
 void pci_wr16(int bus, int dev, int fn, int off, u16 v)
 {
-    u32 f = irq_save();
+    u32 f = irq_save(), at = inl(0xCF8);
     outl(0xCF8, cfgaddr(bus, dev, fn, off));
     outw((u16)(0xCFC + (off & 2)), v);
+    outl(0xCF8, at);
     irq_restore(f);
 }
 
 void PLAT_CALL pci_wr8(int bus, int dev, int fn, int off, plat_u8 v)
 {
-    u32 f = irq_save();
+    u32 f = irq_save(), at = inl(0xCF8);
     outl(0xCF8, cfgaddr(bus, dev, fn, off));
     outb((u16)(0xCFC + (off & 3)), v);
+    outl(0xCF8, at);
     irq_restore(f);
 }
 

@@ -182,6 +182,10 @@ int core_init(struct core_params *p);
 #define CPF_AGAIN 2                 /* core_params.flags, DOS: the loader repeats FN_INIT while asked to */
 #define CPF_NOCLOCK 4               /* before a repeat: INT 1Ah gave no time */
 #define CPF_SECOND 8                /* and the bit where its BCD seconds (DH) stand */
+void core_pnp_firmware_stop(void);              /* all of them, before such a call returns */
+void core_pnp_firmware_again(void);             /* an ACPI device may be open to us now */
+void core_pnp_firmware_wake(int recheck);       /* the PC wakes; 1: opened anew in any case */
+void core_pnp_firmware_late(void);              /* and a device of theirs: tries begin again */
 int core_pnp_start(struct pcidev *d);           /* one devnode, validated PCI resources */
 int core_pnp_start_boot(void);                  /* static VxD of Windows 9x: controllers of the BIOS drives now */
 int core_pnp_stop(u32 bdf, int hw);

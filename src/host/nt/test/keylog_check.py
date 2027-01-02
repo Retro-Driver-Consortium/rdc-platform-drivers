@@ -90,6 +90,33 @@ EXEMPTIONS = {
      r'kprintf("vxd: message %s vm=%08lx\n",name,vm)'):
         "Fixed VMM control message name and VM handle.",
     ("src/i2c/i2chidnt/i2cctrl.c",
+     r'UsbLog(LOG_INFO,"i2c: THC %04x has no ACPI device of its own, left alone\n",c->Device)'):
+        "PCI device ID of the controller.",
+    ("src/i2c/i2chidnt/i2cctrl.c",
+     r'UsbLog(LOG_INFO,"i2c: THC %04x: no usable _DSM, ICRS or ISUB, left alone\n",c->Device)'):
+        "PCI device ID of the controller.",
+    ("src/i2c/i2chidnt/i2cctrl.c",
+     r'UsbLog(LOG_INFO,"i2c: THC %04x: the firmware has a device reset that is not used\n",c->Device)'):
+        "PCI device ID of the controller.",
+    ("src/i2c/i2chidnt/thc.c",
+     r'UsbLog(LOG_ERR,"i2c: THC %04x did not stop, off until Windows starts again\n",t->Device)'):
+        "PCI device ID of the controller.",
+    ("src/i2c/i2chidnt/thc.c",
+     r'UsbLog(LOG_INFO,"i2c: THC %04x started, device at %02x\n",t->Device,t->Fw.Address)'):
+        "PCI device ID of the controller and the I2C address of its device.",
+    ("src/i2c/i2chidnt/thc.c",
+     r'UsbLog(LOG_ERR,"i2c: THC %04x not started: %s\n",t->Device,step)'):
+        "PCI device ID of the controller and a fixed name of the step that failed.",
+    ("src/i2c/i2chidnt/thc.c",
+     r'UsbLog(LOG_INFO,"i2c: THC %04x: status %08x, cause %08x, started again\n",t->Device,Read(t,INT_STATUS),Read(t,ERR_CAUSE))'):
+        "PCI device ID of the controller and its two error registers.",
+    ("src/i2c/i2chidnt/thc.c",
+     r'UsbLog(LOG_INFO,"i2c: THC %04x: no answer to the reset\n",t->Device)'):
+        "PCI device ID of the controller.",
+    ("src/i2c/i2chidnt/thc.c",
+     r'UsbLog(LOG_ERR,"i2c: THC %04x: the device does not finish its reset, off until the next wake\n",t->Device)'):
+        "PCI device ID of the controller.",
+    ("src/i2c/i2chidnt/i2cctrl.c",
      r'UsbFormat(name,sizeof(name),"I2cOwned%u",i)'):
         "Index of the registry setting for the controller's owned range.",
     ("src/i2c/i2chidnt/i2cctrl.c",
@@ -131,8 +158,17 @@ EXEMPTIONS = {
      r'UsbLog(LOG_INFO,"acpi: %s: no usable namespace path, skipping HID candidates\n",d.Name)'):
         "ACPI device name for an unusable namespace path.",
     ("src/i2c/i2chidnt/i2cctrl.c",
-     r'UsbFormat(c->Name,sizeof(c->Name),"%s %s",d.Name,hid)'):
+     r'UsbFormat(c->Name,sizeof(c->Name),"%s %s",name,DwHids[k].Hid)'):
         "ACPI device name and hardware ID used to name the controller.",
+    ("src/i2c/i2chidnt/i2cctrl.c",
+     r'UsbLog(LOG_INFO,"acpi: %s: _STA not readable, controller left alone\n",path)'):
+        "Firmware namespace path of a controller whose _STA gave no result.",
+    ("src/i2c/i2chidnt/i2cctrl.c",
+     r'UsbLog(LOG_INFO,"acpi: %s: no usable address from _CRS, controller left alone\n",path)'):
+        "Firmware namespace path of a controller without a usable address.",
+    ("src/i2c/i2chidnt/i2cctrl.c",
+     r'UsbLog(LOG_INFO,"acpi: %s: %08x is memory, controller left alone\n",path,base)'):
+        "Firmware namespace path and the physical address _CRS gave.",
     ("src/i2c/i2chidnt/i2cctrl.c",
      r'UsbLog(LOG_INFO,"acpi: PCI %02x:%02x.%u: no unique namespace route, skipping HID candidates\n",'
      r'c->Bus,c->Dev,c->Fn)'):
@@ -303,6 +339,12 @@ EXEMPTIONS = {
     ("src/i2c/i2chid/dwi2c.c",
      r'DBG("i2c: %08lx: component type %08lx, not a DesignWare I2C\n",phys,rd(c,IC_COMP_TYPE))'):
         "Controller MMIO base and component type register.",
+    ("src/i2c/i2chid/dwi2c.c",
+     r'DBG("i2c: %s: no usable register address from _CRS\n",path)'):
+        "ACPI namespace path of a controller without a usable address.",
+    ("src/i2c/i2chid/dwi2c.c",
+     r'kprintf("i2c: %s (%08lx): no controller answers\n",path,base)'):
+        "ACPI namespace path and MMIO base of a silent controller.",
     ("src/i2c/i2chid/dwi2c.c",
      r'DBG("i2c: %s: no register address in ACPI\n",acpipath)'):
         "ACPI namespace path for a missing register address.",

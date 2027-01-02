@@ -386,6 +386,8 @@ static NTSTATUS NTAPI DispatchPnp(PDEVICE_OBJECT Dev, PIRP Irp)
         StopDevice(x, FALSE);
         break;
     case IRP_MN_SURPRISE_REMOVAL:
+        if (x->RoleStarted && x->Role->Gone != NULL)
+            x->Role->Gone(x);
 #ifdef PLAT_SMB_WDM
         WdmSmbGone(x);
 #else

@@ -1,6 +1,12 @@
 /* Exercise the shipped resolver and AML namespace checks with live PCI
    configuration and ACPI tables supplied by the test. */
+#define mdelay tp_mdelay
+#define udelay tp_udelay
 #include "tp.h"
+#undef mdelay
+static void after_reset(void);
+#undef udelay
+#define udelay(us) do { tp_udelay(us); after_reset(); } while (0)
 #include "pciraw.h"
 #undef ACPI_H
 #undef I2CBUS_H
@@ -12,9 +18,49 @@ static int nconfig, scan_full, maps, writes, bad_component;
 static u32 registers[0x1000 / 4], intel_registers[0x1000 / 4], psat_reg = 3;
 static int psat_maps, legacy_open, bar_calls, bar_refuse, enables;
 static u32 comp_version = 0x3131332A;            /* IC_COMP_VERSION the stub controller reports */
+#define UCHAR u8
+#include "ctrlcrs.inc"                          /* tables in the shape firmware has them */
+#undef UCHAR
+/* firmware memory, the two windows of a controller in ACPI mode, and what was touched */
+static struct {
+    int on, nvs_maps, held, dead;
+    u32 nvs[16], window[0x1000 / 4], live[0x1000 / 4], power, tolud, decode;
+    int held_at;                                /* register index of a reset that holds it, 0 without */
+} rt;
+
+/* the registers of a controller in ACPI mode answer once power is on */
+static void mdelay(u32 ms)
+{
+    tp_mdelay(ms);
+    if (rt.on && !(rt.power & 3)) memcpy(rt.window, rt.live, sizeof(rt.window));
+}
+
+/* and its component registers once its reset is released */
+static void after_reset(void)
+{
+    if (rt.on && rt.held_at && rt.window[rt.held_at]) {
+        rt.window[0xFC / 4] = 0x44570140;
+        rt.window[0xF8 / 4] = comp_version;
+    }
+}
 
 static void *plat_mmio(u32 phys, u32 len)
 {
+    if (rt.on) {
+        if (len == 4 && phys >= 0x0F000000UL && phys < 0x0F000040UL) {
+            rt.nvs_maps++;
+            return &rt.nvs[(phys - 0x0F000000UL) / 4];
+        }
+        if (len == 4 && phys == (rt.nvs[2] | 0x84)) {
+            psat_maps++;
+            return &rt.power;
+        }
+        if (len == 0x1000 && phys == rt.nvs[1]) {
+            maps++;
+            return rt.window;
+        }
+        return NULL;
+    }
     if (len == 4) {
         psat_maps++;
         return &psat_reg;
@@ -46,9 +92,30 @@ int PLAT_CALL pci_fill(struct pcidev *out, int bus, int dev, int fn)
     }
     return -1;
 }
+static int config_at(int bus, int dev, int fn)
+{
+    int i;
+    for (i = 0; i < nconfig; i++)
+        if (config[i].bus == bus && config[i].dev == dev && config[i].fn == fn) return i;
+    return 31;
+}
+static u32 bridge_bar, bridge_bar2;
+static int bridge_type;
 static u16 lpc_id;                              /* the device id of the LPC bridge at 1F.0 */
 plat_u16 PLAT_CALL pci_rd16(int bus, int dev, int fn, int off)
-{ (void)bus; (void)fn; return (dev == 0x1F && off == 2) ? lpc_id : 0; }
+{
+    if (off == 4) return (plat_u16)(rt.decode >> config_at(bus, dev, fn) & 1 ? 2 : 0);
+    return (dev == 0x1F && off == 2) ? lpc_id : 0;
+}
+plat_u32 PLAT_CALL pci_rd32(int bus, int dev, int fn, int off)
+{
+    if (bus == 4 && dev == 0x11 && off == 0x0C) return (u32)bridge_type << 16;
+    if (bus == 4 && dev == 0x11 && off == 0x10) return bridge_bar;
+    if (bus == 4 && dev == 0x11 && off == 0x14) return bridge_type == 2 ? 0xF1401000UL : bridge_bar2;    /* 2: no BAR there */
+    if (bus || dev || fn) return 0;
+    return off == 0 ? 0x0C048086UL : off == 8 ? 0x06000000UL : off == 0x48 ? (rt.tolud ? 0xFED10001UL : 0) :
+           off == 0xBC ? rt.tolud : 0;
+}
 static void pci_wr16(int bus, int dev, int fn, int off, u16 v)
 { (void)bus; (void)dev; (void)fn; (void)off; (void)v; writes++; }
 void PLAT_CALL pci_enable(struct pcidev *p, int mem, int io, int master)
@@ -1323,6 +1390,487 @@ static void check_legacy_reopen(struct pcidev pci)
     config[1].bar[0] = start;
 }
 
+static void runtime_reset(const u8 *table, u32 size)
+{
+    acpi_aml_tab[0] = table + 36;                /* as aml_load: without the header */
+    acpi_aml_len[0] = size - 36;
+    acpi_naml = 1;
+    memset(&rt, 0, sizeof(rt));
+    memset(runtimes, 0, sizeof(runtimes));
+    nruntimes = 0;
+    ram_end = 0;
+    nover = 0;
+    memset(owned, 0, sizeof(owned));
+    rt.on = 1;
+    rt.nvs[0] = 1;
+    rt.nvs[1] = 0xF1401000UL;
+    rt.nvs[2] = 0xF1402000UL;
+    rt.nvs[3] = 1;
+    rt.power = 8;
+    rt.tolud = 0x80000000UL;
+    rt.window[IC_COMP_TYPE / 4] = DW_TYPE;
+    rt.window[IC_COMP_VERSION / 4] = comp_version;
+    memcpy(rt.live, rt.window, sizeof(rt.live));
+    maps = psat_maps = writes = 0;
+    i2c_bus_mode(I2C_OWN_NONE);
+}
+
+/* no controller; what it may have mapped, and that nothing was written */
+static void runtime_refused(const char *path, const char *what, int windows)
+{
+    u32 before[0x1000 / 4], power = rt.power;
+    int nvs;
+    memcpy(before, rt.window, sizeof(before));
+    CHECK(!i2c_bus_get(path) && maps == windows, "run-time address refused: %s (%d maps)", what, maps);
+    nvs = rt.nvs_maps;
+    CHECK(!i2c_bus_get(path) && maps == windows && rt.nvs_maps == nvs, "and not asked again: %s", what);
+    CHECK(!memcmp(before, rt.window, sizeof(before)) && rt.power == power && !writes, "nothing written: %s", what);
+}
+
+/* Intel controllers in ACPI mode whose address _CRS fills in at run time */
+static void check_runtime(void)
+{
+    static const struct { const char *name; const u8 *table; u32 size; const char *path; int gen; } shapes[] = {
+        { "Bay Trail", CrsBayTrail, sizeof(CrsBayTrail), "\\_SB.I2C1", 1 },
+        { "Haswell", CrsHaswell, sizeof(CrsHaswell), "\\_SB.I2C0", 2 },
+        { "Sunrise Point", CrsSunrise, sizeof(CrsSunrise), "\\_SB.I2C1", 0 }
+    };
+    static const u32 wrong[] = { 0, 0xFFFFFFFFUL, 0xF1401800UL, 0xFFFFF800UL, 0x7FFFF000UL, 0xF1201000UL };
+    static const struct { const char *what, *from, *to; int n; u32 nth; int found; } changes[] = {
+        { "_CRS returns another buffer", "\xA4^RBUF", "\xA4^QBUF", 6, 1, 0 },
+        { "the store names Local0", "\x70\\S1B0RBAS", "\x70\x60RBAS\xA3\xA3\xA3\xA3", 10, 1, 0 },
+        { "no _PS0: no power write, the controller is used as it is", "_PS0", "_PS9", 4, 1, 1 },
+        { "_PS0 does not write PSAT", "PSAT\x0C\xFC\xFF\xFF\xFFPSAT", "PSBT\x0C\xFC\xFF\xFF\xFFPSBT", 13, 1, 1 },
+        { "the region ends before PSAT", "S1B1\x0A\xFF", "S1B1\x0A\x80", 6, 1, 1 },
+        { "_PS0 only reads PSAT", "PSAT\x0C\xFC\xFF\xFF\xFFPSAT", "PSAT\x0C\xFC\xFF\xFF\xFF\x60\xA3\xA3\xA3", 13, 1, 1 },
+        { "_PS0 sets the state bits", "PSAT\x0C\xFC\xFF\xFF\xFFPSAT", "PSAT\x0C\xFF\xFF\xFF\xFFPSAT", 13, 1, 1 },
+        { "a name of the same letters", "SSCN", "S1B0", 4, 1, 0 },
+        { "the address field is not in memory", "GNVS\x00\x0C", "GNVS\x01\x0C", 6, 1, 0 },
+        { "the address field lies behind its region", "\x00\x00\x00\x0F\x0A\x40", "\x00\x00\x00\x0F\x0A\x06", 6, 1, 0 }
+    };
+    static u8 copy[sizeof(CrsBayTrail)], haswell[sizeof(CrsHaswell)];
+    const u8 *saved_tab[ARRAY_SIZE(acpi_aml_tab)];
+    u32 saved_len[ARRAY_SIZE(acpi_aml_len)], owner, key, at;
+    int saved_naml = acpi_naml, saved_psat = psat_maps, saved_maps = maps, i;
+    struct i2cbus *c;
+
+    memcpy(saved_tab, acpi_aml_tab, sizeof(saved_tab));
+    memcpy(saved_len, acpi_aml_len, sizeof(saved_len));
+    for (i = 0; i < (int)ARRAY_SIZE(shapes); i++) {
+        runtime_reset(shapes[i].table, shapes[i].size);
+        i2c_resolve(shapes[i].path, &owner);
+        CHECK(owner == I2C_OWN_NONE && !maps && !psat_maps, "%s: the address is found, no register touched", shapes[i].name);
+        {   /* and its touch pad by the discovery that the start uses */
+            struct acpi_hidi2c pads[4];
+            int k, n = acpi_hid_i2c_owner(pads, 4), hits = 0;
+            for (k = 0; k < n; k++)
+                hits += !pads[k].incomplete && pads[k].nresource == 1 && pads[k].resource[0].addr == 0x2C &&
+                        !strcmp(pads[k].resource[0].path, shapes[i].path);
+            CHECK(hits == 1, "%s: its touch pad is found once (%d of %d)", shapes[i].name, hits, n);
+        }
+        rt.power = shapes[i].gen ? 0x800B : 0x0B;
+        if (shapes[i].gen) memset(rt.window, 0xFF, sizeof(rt.window));  /* silent until it has power */
+        c = i2c_bus_get(shapes[i].path);
+        CHECK(c && maps == 1 && c->phys == 0xF1401000UL, "%s: the controller starts", shapes[i].name);
+        CHECK(rt.window[(shapes[i].gen ? 0x804 : 0x204) / 4] == (u32)(shapes[i].gen ? 3 : 7),
+              "%s: its private reset is released", shapes[i].name);
+        CHECK(psat_maps == (shapes[i].gen != 0) && rt.power == (shapes[i].gen ? 8UL : 0x0BUL),
+              "%s: power on through its own PSAT, and only if it has one", shapes[i].name);
+        CHECK(i2c_bus_lookup(shapes[i].path, 0, &owner, &key) && key == 0xF1401000UL, "%s: the live bus is found", shapes[i].name);
+        /* a wake: off, and started again with the same mappings */
+        i2c_bus_off_one(I2C_OWN_NONE, 1);
+        at = (u32)rt.nvs_maps;
+        rt.power = 0x0B;
+        CHECK(i2c_bus_get(shapes[i].path) == c && maps == 1 && psat_maps <= 1 && (u32)rt.nvs_maps == at,
+              "%s: a wake uses the same mappings", shapes[i].name);
+    }
+    for (i = 0; i < (int)ARRAY_SIZE(wrong); i++) {
+        runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+        rt.nvs[1] = wrong[i];
+        runtime_refused("\\_SB.I2C1", "an address that cannot be one", 0);
+    }
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    rt.tolud = 0;
+    runtime_refused("\\_SB.I2C1", "the end of memory is not known", 0);
+    /* without TOLUD: the lowest BAR in use, here F1101000 */
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    rt.tolud = 0;
+    rt.decode = 7;
+    CHECK(i2c_bus_get("\\_SB.I2C1") && memory_end() == 0xF1101000UL, "above the lowest BAR in use");
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    rt.tolud = 0;
+    rt.decode = 7;
+    rt.nvs[1] = 0xF1100000UL;
+    runtime_refused("\\_SB.I2C1", "below the lowest BAR in use", 0);
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    rt.window[IC_COMP_TYPE / 4] = 0x12345678UL;
+    runtime_refused("\\_SB.I2C1", "another device", 1);
+    /* all component registers 0: held in reset, or nothing of the kind */
+    for (i = 0; i < 4; i++) {
+        runtime_reset(i & 1 ? CrsSunrise : CrsBayTrail, i & 1 ? sizeof(CrsSunrise) : sizeof(CrsBayTrail));
+        memset(rt.window, 0, sizeof(rt.window));
+        rt.held_at = i < 2 ? (i ? 0x204 : 0x804) / 4 : 0;
+        c = i2c_bus_get("\\_SB.I2C1");
+        CHECK(!c == (i >= 2), "a controller held in reset starts, a page of zeros does not (%d)", i);
+        CHECK(i < 2 || (!rt.window[0x240 / 4] && !rt.window[0]), "nothing but the reset is written (%d)", i);
+    }
+    /* the first window stays and a BAR has come over the second: no write there */
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    c = i2c_bus_get("\\_SB.I2C1");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    at = config[1].bar[0];
+    config[1].bar[0] = rt.nvs[2];
+    rt.power = 3;
+    CHECK(c && i2c_bus_get("\\_SB.I2C1") == c && rt.power == 3, "a BAR over the power register's page");
+    config[1].bar[0] = at;
+    /* what a table may say and what the lookup makes of it */
+    for (i = 0; i < (int)ARRAY_SIZE(changes); i++) {
+        memcpy(copy, CrsBayTrail, sizeof(copy));
+        for (at = 36, key = 0; at + changes[i].n <= sizeof(copy); at++)
+            if (!memcmp(copy + at, changes[i].from, changes[i].n) && ++key == changes[i].nth) break;
+        CHECK(at + changes[i].n <= sizeof(copy), "table change %d is made", i);
+        memcpy(copy + at, changes[i].to, changes[i].n);
+        runtime_reset(copy, sizeof(copy));
+        rt.power = 3;
+        c = i2c_bus_get("\\_SB.I2C1");
+        CHECK(!c == !changes[i].found && rt.power == 3, "%s", changes[i].what);
+    }
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    memset(rt.window, 0xFF, sizeof(rt.window));
+    runtime_refused("\\_SB.I2C1", "a silent device", 1);
+    /* the power register: only as such, and only in a page of its own */
+    for (i = 0; i < 4; i++) {
+        static const u32 second[] = { 0xF1402000UL, 0xF1401000UL, 0x7FFFF000UL, 0xF1402010UL };
+        runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+        rt.nvs[2] = second[i];
+        rt.power = i ? 3 : 0xFFFFFFFFUL;
+        at = rt.power;
+        CHECK(i2c_bus_get("\\_SB.I2C1") && rt.power == at && psat_maps == !i, "power register %d left alone", i);
+    }
+    /* LPD0 that clears nothing: no power write */
+    memcpy(haswell, CrsHaswell, sizeof(haswell));
+    for (at = 36; at + 9 < sizeof(haswell) && memcmp(haswell + at, "\x7B\x83\x68\x0C\xFC", 5); at++) {}
+    CHECK(at + 9 < sizeof(haswell), "LPD0 is in the table");
+    memset(haswell + at, 0xA3, 3);
+    runtime_reset(haswell, sizeof(haswell));
+    rt.power = 3;
+    CHECK(i2c_bus_get("\\_SB.I2C0") && rt.power == 3, "an LPD0 that changes nothing gives no power write");
+    /* two sources for one address: no guess. The length's store is pointed at the address. */
+    memcpy(haswell, CrsHaswell, sizeof(haswell));
+    for (at = 36; at + 8 < sizeof(haswell) && memcmp(haswell + at, "\x70\x0B\x00\x10" "B0LN", 8); at++) {}
+    CHECK(at + 8 < sizeof(haswell), "the store of the length is in the table");
+    memcpy(haswell + at + 4, "B0AD", 4);
+    runtime_reset(haswell, sizeof(haswell));
+    runtime_refused("\\_SB.I2C0", "two sources for the address", 0);
+    runtime_reset(CrsEndless, sizeof(CrsEndless));
+    CHECK(i2c_bus_get("\\_SB.I2C1") != NULL, "no AML is run: a loop before the store does not matter");
+    memcpy(copy, CrsBayTrail, sizeof(copy));
+    for (at = 36; at + 9 < sizeof(copy) && memcmp(copy + at, "80860F41", 8); at++) {}
+    memcpy(copy + at, "AMDI0019", 8);
+    runtime_reset(copy, sizeof(copy));
+    runtime_refused("\\_SB.I2C1", "an id that is not listed", 0);
+    CHECK(!rt.nvs_maps, "and its firmware memory is not read");
+    runtime_reset(CrsPorts, sizeof(CrsPorts));
+    runtime_refused("\\_SB.I2C1", "an address from a port", 0);
+
+    memset(&rt, 0, sizeof(rt));
+    memset(owned, 0, sizeof(owned));
+    memset(runtimes, 0, sizeof(runtimes));
+    nruntimes = 0;
+    memcpy(acpi_aml_tab, saved_tab, sizeof(saved_tab));
+    memcpy(acpi_aml_len, saved_len, sizeof(saved_len));
+    acpi_naml = saved_naml;
+    psat_maps = saved_psat;
+    maps = saved_maps;
+    i2c_bus_mode(I2C_OWN_NONE);
+}
+
+#ifdef I2C_BOOT_WINDOW
+/* a VxD loaded at the start of Windows: what pnpboot.c says to each page */
+static int boot_answer = 1, boot_asked;
+static u32 boot_refused;
+static u32 off_uid = 0xFF, seen_uid;
+int plat_i2c_off(const char *hid, u32 uid)
+{
+    seen_uid = uid;
+    return uid == off_uid && !strcmp(hid, "80860F41");
+}
+int plat_i2c_window(u32 base, u32 len, int power)
+{
+    CHECK(len >= 0x1000 && !(base & 0xFFF), "pages are asked for");
+    (void)power;
+    boot_asked++;
+    return base == boot_refused ? 0 : boot_answer;
+}
+
+static u32 route(const char *path)
+{
+    u32 owner;
+    i2c_resolve(path, &owner);
+    return owner;
+}
+
+static void check_boot_window(void)
+{
+    const u8 *saved_tab = acpi_aml_tab[0];
+    u32 saved_len = acpi_aml_len[0];
+    struct pcidev saved = config[2];
+    u32 again[2];
+    static struct pcidev bars[sizeof(config) / sizeof(config[0])];
+    static u32 before[0x1000 / 4];
+    struct i2cbus *c;
+    int saved_maps = maps, saved_psat = psat_maps, i;
+
+    for (i = 0; i < 12; i++) {
+        int starts = i == 1 || i == 4 || i == 7 || i == 9 || i == 10;
+        static const char *const what[] = {
+            "asked, and not for us", "for us", "a function inside it", "a function inside the page of the power register",
+            "a function just above", "a bridge inside it", "another device holds the page of the power register",
+            "given by Windows itself, whatever lies there", "a 64-bit BAR inside it",
+            "a CardBus bridge elsewhere, whose next register is no BAR", "given by Windows itself, its power page to nobody",
+            "a host bridge with a BAR far down its list"
+        };
+        runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+        rt.power = 3;
+        boot_answer = i == 0 ? 0 : i == 7 || i == 10 ? 1 : 2;
+        boot_refused = i == 6 || i == 10 ? 0xF1402000UL : 0;
+        bridge_type = i == 5 || i == 9 ? 2 : 0;
+        config[2] = saved;
+        bridge_bar = 0;
+        config[2].cls = 2;                      /* no I2C function: those are looked at before */
+        if (i == 2 || i == 7) config[2].bar[3] = 0xF1401800UL;
+        if (i == 3) config[2].bar[3] = 0xF1402F00UL;
+        if (i == 4) config[2].bar[3] = 0xF1403000UL;
+        if (i == 8) config[2].bar[2] = 0xF1401004UL;
+        if (i == 5) {
+            memset(config[2].bar, 0, sizeof(config[2].bar));
+            bridge_bar = 0xF1401000UL;
+        }
+        if (i == 9) bridge_bar = 0xF1410000UL;
+        if (i == 11) {
+            config[2].cls = 6;
+            config[2].bar[5] = 0xF1401000UL;
+        }
+        if (i == 2) {                           /* it moves there after an earlier controller's scan */
+            config[2].bar[3] = 0;
+            ninventory = pci_scan(inventory, ARRAY_SIZE(inventory));
+            config[2].bar[3] = 0xF1401800UL;
+            i2c_busy = 1;
+        }
+        CHECK(!i2c_bus_get("\\_SB.I2C1") == !starts, "static load: %s", what[i]);
+        CHECK(starts || (!maps && !psat_maps && !writes && rt.power == 3), "nothing touched: %s", what[i]);
+        i2c_busy = 0;
+    }
+    /* the window itself: its size, each of its pages, and the second BAR of a bridge */
+    config[2] = saved;
+    config[2].cls = 2;
+    bridge_bar = boot_refused = bridge_type = nover = 0;     /* each case its own PC */
+    boot_answer = 2;
+    CHECK(window_free("\\_SB.I2C1", 0xF1401000UL, 0x10000, 0) && !window_free("\\_SB.I2C1", 0xF1401000UL, 0x11000, 0), "64 KB at most");
+    config[2].bar[3] = 0xF1402000UL;
+    CHECK(window_free("\\_SB.I2C1", 0xF1401000UL, 0x1000, 0) && !window_free("\\_SB.I2C1", 0xF1401000UL, 0x2000, 0), "a BAR in the second page");
+    config[2].bar[3] = nover = 0;
+    bridge_type = 1;
+    bridge_bar2 = 0xF1401000UL;
+    CHECK(!window_free("\\_SB.I2C1", 0xF1401000UL, 0x1000, 0), "the second BAR of a bridge");
+    bridge_bar2 = nover = 0;
+    CHECK(window_free("\\_SB.I2C1", 0xF1401000UL, 0x1000, 0) && seen_uid, "and none");
+    off_uid = seen_uid;
+    CHECK(!window_free("\\_SB.I2C1", 0xF1401000UL, 0x1000, 0), "one that is disabled");
+    boot_answer = 1;
+    CHECK(window_free("\\_SB.I2C1", 0xF1401000UL, 0x1000, 0), "but started by Windows");
+    boot_answer = 2;
+    off_uid = 0xFF;
+
+    /* a wake: the controller answers late */
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    boot_answer = 2;
+    CHECK(i2c_bus_get("\\_SB.I2C1") && i2c_firmware_intact(), "open, with its settings");
+    rt.window[IC_FS_HCNT / 4] ^= 1;
+    CHECK(!i2c_firmware_intact(), "a lost setting shows");
+    rt.window[IC_FS_HCNT / 4] ^= 1;
+    rt.window[IC_COMP_TYPE / 4] = 0xFFFFFFFFUL;
+    CHECK(!i2c_firmware_intact(), "so does one that does not answer");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    CHECK(i2c_firmware_intact() && !i2c_bus_get("\\_SB.I2C1"), "it does not open");
+    rt.window[IC_COMP_TYPE / 4] = DW_TYPE;
+    CHECK(!i2c_bus_get("\\_SB.I2C1"), "and is given up");
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") != NULL, "until it is looked for again");
+    i2c_firmware_fresh();
+    CHECK(nruntimes == 1 && i2c_bus_get("\\_SB.I2C1"), "an open one is kept");
+    /* a wake that leaves every BAR of the PC unset and off: the end of memory is known from before */
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    boot_answer = 2;
+    bridge_type = 0;
+    memcpy(bars, config, sizeof(config));
+    rt.tolud = 0;
+    rt.decode = 7;
+    CHECK(i2c_bus_get("\\_SB.I2C1") && memory_end() == 0xF1101000UL, "open before the standby");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    for (i = 0; i < nconfig; i++) {
+        memset(config[i].bar, 0, sizeof(config[i].bar));
+        config[i].cls = 2;                      /* no I2C function among them: one without a BAR refuses, see below */
+    }
+    rt.decode = 0;
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") && memory_end() == 0xF1101000UL, "the same address: it opens without any BAR");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    config[2].bar[0] = 0xF2000000UL;
+    rt.decode = 4;
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") && memory_end() == 0xF1101000UL, "nor does a first BAR above it raise the end");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    config[2].bar[0] = 0xF1401000UL;
+    i2c_firmware_fresh();
+    rt.power = 3;
+    memset(rt.window, 0xFF, sizeof(rt.window));
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && rt.power == 3, "a BAR over its address: no power write");
+    config[2].bar[0] = 0;
+    rt.decode = 0;
+    memcpy(rt.window, rt.live, sizeof(rt.window));
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && rt.power == 3, "nor when that BAR is unset after the next wake");
+    config[2].bar[0] = 0xF1601000UL;
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") && !(rt.power & 3) && !nover, "only when it is elsewhere");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    /* the same over the page of the power register, and by a 64-bit BAR that goes above 4 GB */
+    config[2].bar[0] = 0xF1402004UL;
+    rt.power = 3;
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && rt.power == 3, "a BAR over the power register");
+    config[2].bar[0] = 4;
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && rt.power == 3, "and unset");
+    config[2].bar[1] = 1;
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") && !(rt.power & 3), "and above 4 GB");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    config[2].bar[0] = config[2].bar[1] = 0;
+    /* an I2C function: its second BAR, which can be absent, and here begins before the page */
+    config[0].cls = 0x0C;
+    config[0].sub = 0x80;
+    config[0].bar[0] = 0xF1501000UL;
+    config[0].bar[1] = 0xF1400000UL;
+    rt.power = 3;
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && nover == 1, "the second BAR of an I2C function");
+    config[0].bar[1] = 0;
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && rt.power == 3, "unset");
+    CHECK(!independent(0xF1401000UL, 0x1000, I2C_OWN_NONE), "and for the ids that have no other check");
+    config[0].bar[0] = 0xF1401004UL;
+    nover = 0;
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && nover == 1, "a 64-bit BAR of an I2C function");
+    config[0].bar[0] = 0xF1501004UL;
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") && !nover, "the same BAR elsewhere");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    note_over(0xF1401000UL, &config[0], 1);
+    config[0].bar[0] = 0xF1501000UL;
+    config[0].cls = 2;
+    config[0].bar[1] = 0xF1502000UL;
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") != NULL, "elsewhere");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    config[0].bar[0] = config[0].bar[1] = 0;
+    /* a function that is gone, and more of them than are kept */
+    note_over(0xF1401000UL, &config[2], 0);
+    config[2].bar[0] = 0xF1601000UL;
+    config[2].dev ^= 1;
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1"), "a function that is not found");
+    config[2].dev ^= 1;
+    i2c_firmware_fresh();
+    CHECK(i2c_bus_get("\\_SB.I2C1") && !nover, "and is");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    for (i = 0; i < MAXBUS; i++) note_over(0xF1700000UL + ((u32)i << 12), &config[2], 0);
+    note_over(0xF1700000UL, &config[2], 0);
+    i2c_firmware_fresh();
+    CHECK(nover == MAXBUS && i2c_bus_get("\\_SB.I2C1"), "as many as are kept");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    note_over(0xF1710000UL, &config[2], 0);
+    i2c_firmware_fresh();
+    CHECK(!i2c_bus_get("\\_SB.I2C1"), "one more: no page is free");
+    nover = 0;
+    config[2].bar[0] = 0;
+    /* the firmware gives another address: the old one answers nothing and is only read */
+    memset(rt.window, 0xFF, sizeof(rt.window));
+    rt.power = 0xFFFFFFFFUL;                    /* both state bits set: only its shape forbids the write */
+    i2c_firmware_fresh();
+    memcpy(before, rt.window, sizeof(before));
+    CHECK(!i2c_bus_get("\\_SB.I2C1") && !memcmp(before, rt.window, sizeof(before)) && rt.power == 0xFFFFFFFFUL && !writes, "nothing at the old address: nothing written");
+    rt.nvs[1] = 0xF1601000UL;
+    rt.power = 3;
+    memcpy(rt.window, rt.live, sizeof(rt.window));
+    CHECK(!i2c_bus_get("\\_SB.I2C1"), "given up");
+    i2c_firmware_fresh();
+    c = i2c_bus_get("\\_SB.I2C1");
+    CHECK(c && c->phys == 0xF1601000UL, "the next try takes the new address");
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    /* and none at all */
+    memset(rt.window, 0xFF, sizeof(rt.window));
+    CHECK(!i2c_bus_get("\\_SB.I2C1"), "it does not answer");
+    rt.nvs[1] = 0;
+    i2c_firmware_fresh();
+    runtime_refused("\\_SB.I2C1", "no address after the wake", maps);
+    memcpy(config, bars, sizeof(config));
+    runtime_reset(CrsBayTrail, sizeof(CrsBayTrail));
+    boot_answer = 2;
+    CHECK(i2c_bus_get("\\_SB.I2C1") != NULL, "as at first");
+    /* and the BARs come back late */
+    i2c_bus_off_one(I2C_OWN_NONE, 0);
+    CHECK(route("\\_SB.I2C1") == I2C_OWN_NONE, "its address is known");
+    memcpy(bars, config, sizeof(config));
+    for (i = 0; i < nconfig; i++) memset(config[i].bar, 0, sizeof(config[i].bar));
+    config[0].cls = 0x0C;
+    config[0].sub = 0x80;
+    ninventory = -1;
+    CHECK(route("\\_SB.I2C1") == I2C_OWN_UNKNOWN, "not with the BARs at 0");
+    memcpy(config, bars, sizeof(config));
+    i2c_busy = 1;
+    CHECK(route("\\_SB.I2C1") == I2C_OWN_UNKNOWN, "nor by the old list of them");
+    i2c_firmware_fresh();
+    CHECK(route("\\_SB.I2C1") == I2C_OWN_NONE, "but when it is looked for again");
+    /* an open one is not lost by that, when another is looked for meanwhile */
+    CHECK(i2c_bus_get("\\_SB.I2C1") != NULL, "it opens");
+    for (i = 0; i < nconfig; i++) memset(config[i].bar, 0, sizeof(config[i].bar));
+    config[0].cls = 0x0C;
+    config[0].sub = 0x80;
+    i2c_firmware_fresh();
+    CHECK(route("\\_SB.I2C1") == I2C_OWN_UNKNOWN, "the BARs are away again");
+    memcpy(config, bars, sizeof(config));
+    i2c_firmware_fresh();
+    CHECK(nruntimes == 1 && route("\\_SB.I2C1") == I2C_OWN_NONE && i2c_bus_get("\\_SB.I2C1") &&
+          i2c_bus_lookup("\\_SB.I2C1", 0, &again[0], &again[1]), "and it stays usable");
+    i2c_busy = 0;
+
+    config[2] = saved;
+    bridge_bar = boot_refused = bridge_type = 0;
+    memset(&rt, 0, sizeof(rt));
+    memset(owned, 0, sizeof(owned));
+    memset(runtimes, 0, sizeof(runtimes));
+    nruntimes = 0;
+    acpi_aml_tab[0] = saved_tab;
+    acpi_aml_len[0] = saved_len;
+    i2c_bus_mode(I2C_OWN_NONE);
+    boot_answer = boot_asked = 0;
+    CHECK(i2c_bus_get("\\_SB.AMDC") && !boot_asked, "a controller of other ids is not asked for");
+    i = lpc_id;
+    lpc_id = 0x31E8;
+    CHECK(!i2c_bus_get("\\_SB_.PCI0.I2C5") && boot_asked, "one of the nine ids with a fixed address is");
+    lpc_id = (u16)i;
+    boot_asked = 0;
+    memset(owned, 0, sizeof(owned));
+    boot_answer = 1;
+    maps = saved_maps;
+    psat_maps = saved_psat;
+    i2c_bus_mode(I2C_OWN_NONE);
+}
+#endif
+
 int main(void)
 {
     static u8 aml[2048], extra[512];
@@ -1352,6 +1900,10 @@ int main(void)
     fill(0, 0, 0x15, 0, 0xF1201000);
     fill(1, 0, 0x15, 1, 0xF1203000);
     fill(2, 4, 0x11, 0, 0xF1101000);
+    check_runtime();
+#ifdef I2C_BOOT_WINDOW
+    check_boot_window();
+#endif
     check_namespace_scans();
     check_review_cases();
     check_opaque_cases();

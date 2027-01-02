@@ -43,6 +43,11 @@ u32 i2c_bus_owner(struct i2cbus *b);
 void i2c_bus_off_one(u32 owner, int hw);
 void i2c_bus_revoke(u32 owner);                         /* caller holds irq */
 int i2c_start_owner(struct pcidev *pcis, int n, u32 owner);
+int i2c_stop_firmware(void);            /* all of I2C_OWN_NONE; the next start opens them again */
+int i2c_suspend_firmware(void);         /* the same, and the clients keep their devices */
+int i2c_firmware_intact(void);          /* the open ones still have their settings */
+int i2c_firmware_missing(int again);    /* how many did not open; 1: the next start tries them again */
+void i2c_firmware_fresh(void);          /* dwi2c.c, for the line above */
 int i2c_stop_owner(u32 owner, int hw);
 int i2c_suspend_owner(u32 owner);
 void i2c_suspend(void);

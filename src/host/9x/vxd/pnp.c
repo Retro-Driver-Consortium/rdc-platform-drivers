@@ -257,6 +257,8 @@ static void forget_node(struct pnode *p, int hw)
     if (p->kind == PK_PCI) {
         stop_pci(p, hw);
         p->retry_pci = 0;
+    } else if (p->kind == PK_ACPI_I2C && p->dn) {
+        pkg_boot_stopped(p->dn);
     }
     p->dn = 0;
     p->usbid = 0;
@@ -294,6 +296,12 @@ static u32 allocated_i2c_window(const struct pnode *p, const struct pcidev *d)
     for (i = 0; i < cfg.nmem && i < MAX_MEM_REGISTERS; i++)
         if (cfg.membase[i] == base && cfg.memlen[i] >= 0x1000) return base;
     return 0;
+}
+
+/* A 64-bit BAR0 above 4 GB cannot be mapped here, and no later try changes that */
+static int window_above_4g(const struct pcidev *d)
+{
+    return (d->bar[0] & 7) == 4 && d->bar[1] != 0;
 }
 
 int i2c_pci_class(const struct pcidev *p);        /* dwi2c.c: class 0C80h, or Intel 1180h with a listed I2C id */
@@ -390,8 +398,23 @@ static int batch_run(void)
             }
             if (i2c) window = allocated_i2c_window(p, &d);
             if (p->dn != dn || !pending_pci(p)) continue;
+            if (i2c) {
+                /* the calls above can let in a STOP, a move of the BAR and a new START */
+                struct pcidev now;
+                if (!refresh_pci(p, &now) || now.bar[0] != d.bar[0] || now.bar[1] != d.bar[1]) {
+                    pending = 1;
+                    continue;
+                }
+            }
             if (d.cls == 0x0C && d.sub == 5) {
                 p->started = p->retry_pci = 0;
+                cm_set_private_problem(dn, 0, 0);
+                continue;
+            }
+            if (i2c && !window && window_above_4g(&d)) {
+                p->started = p->retry_pci = 0;
+                kprintf("pnp: %02lx:%02lx.%lu: registers above 4 GB, controller not started\n",
+                        p->bdf >> 8, (p->bdf >> 3) & 0x1F, p->bdf & 7);
                 cm_set_private_problem(dn, 0, 0);
                 continue;
             }
@@ -439,6 +462,7 @@ static void batch_failed(int core_up)
     for (i = 0; i < n; i++) {
         struct pnode *p = pnp_node_by_dn(failed[i]);
         if (p && !p->started) {
+            if (p->kind == PK_ACPI_I2C) pkg_boot_stopped(failed[i]);
             cm_set_private_problem(failed[i], 0, 0);
             kprintf("pnp: cannot start controller %08lx\n", failed[i]);
         }
@@ -559,6 +583,11 @@ void __cdecl vxd_batch_appy(u32 ref)
         if (!vxd_core_up()) {
             pnp_retire_invalid();
             if (shutting_down || !batch_pending()) return;
+            /* asked even if Windows starts one: another may be without a node */
+            if (vxd_deferred_boot() && !pkg_boot_wanted()) {
+                batch_core_start = 0;
+                if (!batch_pending()) return;
+            }
             if (vxd_core_start_pnp_appy()) {
                 if (vxd_static_start_pending()) kprintf("pnp: deferred core start failed\n");
                 batch_core_start = 0;
@@ -613,6 +642,9 @@ u32 __cdecl vxd_cmconfig(u32 func, u32 sub, u32 dn, u32 ref, u32 flags)
         if (!p || p->kind != PK_PCI || (sub != 0 && sub != 1)) return CR_DEFAULT;
         return i2cif_can_stop(p->bdf) ? CR_SUCCESS : CR_FAILURE;
     }
+    /* the firmware's controllers share an owner, so each answers for its clients */
+    if (p && p->kind == PK_ACPI_I2C && func == CONFIG_TEST && (sub == 0 || sub == 1) && pkg_boot_holds(dn) &&
+        !i2cif_can_stop(0x10000UL)) return CR_FAILURE;          /* I2C_OWN_NONE */
     if (cb && (cb->opts & OPT_DEBUG)) kprintf("pnp: config %lu/%lu devnode %08lx\n", func, sub, dn);
     if (func == CONFIG_SHUTDOWN || func == CONFIG_PRESHUTDOWN)
         pnp_close_start_admission();
@@ -625,10 +657,17 @@ u32 __cdecl vxd_cmconfig(u32 func, u32 sub, u32 dn, u32 ref, u32 flags)
            through the same path as a PCI start, with no controller handover. */
         if (func == CONFIG_START && !vxd_core_up()) {
             read_options(dn);
-            return batch_schedule(p) ? CR_SUCCESS : CR_FAILURE;
+            if (!batch_schedule(p)) return CR_FAILURE;
+            pkg_boot_started(dn, p->id);
+            return CR_SUCCESS;
         }
+        if (func == CONFIG_START) pkg_boot_started(dn, p->id);
+        if (func == CONFIG_APM && apm_action(sub) > 0) core_pnp_firmware_late();
         if (func == CONFIG_STOP || func == CONFIG_PREREMOVE || func == CONFIG_PREREMOVE2 ||
-            func == CONFIG_REMOVE) p->started = 0;
+            func == CONFIG_REMOVE) {
+            p->started = 0;
+            pkg_boot_stopped(dn);
+        }
     }
     if (p->kind != PK_PCI) {
         if (func == CONFIG_REMOVE) {
@@ -642,6 +681,17 @@ u32 __cdecl vxd_cmconfig(u32 func, u32 sub, u32 dn, u32 ref, u32 flags)
     switch (func) {
     case CONFIG_START: {
         struct cmconfig cfg;
+        struct pcidev d;
+        /* Windows fills in only the lower half of such a BAR and takes that for its
+           address. A failed start is what Device Manager shows; a private problem set
+           later for a node that has started has no effect. WIN4G.VXD moves BARs
+           before this. */
+        if (refresh_pci(p, &d) && is_pci_i2c(&d) && window_above_4g(&d)) {
+            kprintf("pnp: start %02lx:%02lx.%lu refused, registers above 4 GB\n",
+                    p->bdf >> 8, (p->bdf >> 3) & 0x1F, p->bdf & 7);
+            stop_pci(p, 0);               /* and what an earlier start left open */
+            return CR_FAILURE;
+        }
         memset(&cfg, 0, sizeof(cfg));
         if (cm_get_alloc_log_conf(&cfg, dn, 0) == CR_SUCCESS)
             kprintf("pnp: start %02lx:%02lx.%lu, %u memory window(s) at %08lx, %u I/O range(s), IRQ %d\n",

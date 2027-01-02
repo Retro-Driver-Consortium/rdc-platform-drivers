@@ -25,6 +25,14 @@ int main(void)
                             MAXULONG, 0, 0, 133) < 0 && NCtrl == 0,
         "wrong component signature leaves an unknown function alone");
     g_bad_type = 0;
+    chk(I2cControllerAssign(0x90000000, (UCHAR *)g_dw, 0x204, MAXULONG, 0, 3, 120) < 0 &&
+        g_dw[0x204 / 4] == 0, "private registers at 0x200 must fit in their START range");
+    controller = I2cControllerAssign(0x90000000, (UCHAR *)g_dw, 0x1000, MAXULONG, 0, 3, 120);
+    chk(controller == 0 && g_dw[0x204 / 4] == 7 && g_dw[0x804 / 4] == 0 && g_pci_writes == 0 &&
+        Ctrls[0]->Priv == 0x200 && Ctrls[0]->Rst == 7 && Ctrls[0]->ClkMhz == 120,
+        "an ACPI controller of kind 3 leaves its reset at 0x204 and nowhere else");
+    NCtrl = 0;
+    memset(&Assigned[0], 0, sizeof(Assigned[0]));
     controller = I2cControllerAssign(0x90000000, (UCHAR *)g_dw, sizeof(g_dw), MAXULONG, 0, 1, 133);
     chk(controller == 0 && g_dw[0x804 / 4] == 3 && g_pci_writes == 0,
         "assigned DesignWare page starts without PCI configuration writes");

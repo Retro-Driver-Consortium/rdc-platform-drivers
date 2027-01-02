@@ -12,6 +12,9 @@
 #include "platpm.h"
 #include "pcibar.h"
 #include "i2cctrl.h"
+#ifdef PLAT_THC
+#include "thc.h"
+#endif
 
 #if !defined(USB_HARNESS) && !defined(PLAT_I2C_WDM)
 #include "i2cif_query.h"
@@ -113,17 +116,22 @@ typedef struct _DW_CTRL {
 #ifdef PLAT_I2C_WDM
     ULONGLONG   AssignedBase;
     ULONG       AssignedLength;
+#else
+    ULONG       Window;             /* length from an evaluated _CRS, else 0 */
 #endif
     ULONG       Phys;
     UCHAR       Bus, Dev, Fn;
     UCHAR       Pci;
     USHORT      Vendor, Device;
     ULONG       ClkMhz;
-    UCHAR       Kind;               /* DwInit kind: 0 clock, 1 Bay Trail, 2 Haswell */
+    UCHAR       Kind;               /* dwi2cids.h: 1 Bay Trail, 2 Haswell, else by the clock */
     ULONG       Priv;               /* LPSS private reset register offset, 0 = none */
     ULONG       Rst;                /* the reset value written there (3 or 7) */
     ULONG       TxDepth, RxDepth;
     UCHAR       BiosFast;
+#ifdef PLAT_THC
+    THC        *Thc;                /* a Touch Host Controller: no register of the above is its */
+#endif
     UCHAR       Busy;               /* an asynchronous read is in the FIFO */
     UCHAR       BusyLen;
     void       *Owner;
@@ -652,6 +660,18 @@ static ULONG Count(ULONG Mhz, ULONG Ns, ULONG Sub)
 {
     ULONG v = (Mhz * Ns + 500) / 1000;
     return v > Sub + 8 ? v - Sub : 8;
+}
+
+/* the LPSS private registers of an ACPI controller's kind (dwi2cids.h) and the
+   value that ends its reset */
+static ULONG KindPriv(UCHAR Kind)
+{
+    return Kind == 1 || Kind == 2 ? 0x800 : Kind == 3 ? 0x200 : 0;
+}
+
+static ULONG KindReset(UCHAR Kind)
+{
+    return Kind == 3 ? 7 : 3;
 }
 
 /* take a controller out of the LPSS private reset, as the probe and the ACPI
@@ -1215,12 +1235,65 @@ static const struct { const char *Hid; UCHAR Kind; UCHAR Mhz; } DwHids[] = {
 static ULONG Forbid[4];
 static int NForbid;
 
+/* The devices above whose table bytes hold an address. The others are left to
+   EvaluatedControllers. */
+#define MAX_LITERAL 32
+static const char *Literal[MAX_LITERAL];
+static int NLiteral;
+
+/* A mapped page of an ACPI controller: out of its private reset, identified
+   and added. FALSE when the page is not one. An Evaluated page is written to
+   only when it reads as a controller held in reset does. */
+#ifndef PLAT_I2C_WDM
+static BOOLEAN AddAcpiCtrl(ULONG base, int k, const char *name, const char *route, BOOLEAN Evaluated)
+{
+    ULONG priv = KindPriv(DwHids[k].Kind), rst = KindReset(DwHids[k].Kind);
+    UCHAR *regs = (UCHAR *)OsMapMmio(0, base, 0x1000);
+    DW_CTRL *c;
+
+    if (regs == NULL) return FALSE;
+    if (Evaluated && MmioRd32(regs + DW_COMP_TYPE) != DW_TYPE_VALUE &&
+        (MmioRd32(regs + DW_COMP_TYPE) != 0 || MmioRd32(regs + DW_COMP_VERSION) != 0 ||
+         MmioRd32(regs + DW_COMP_PARAM1) != 0)) {
+        OsUnmapMmio(regs, 0x1000);
+        return FALSE;
+    }
+    if (priv && (MmioRd32(regs + priv + 4) & rst) != rst && MmioRd32(regs + priv + 4) != 0xFFFFFFFFUL) {
+        MmioWr32(regs + priv + 4, rst);
+        OsStallUs(100);
+    }
+    if (MmioRd32(regs + DW_COMP_TYPE) != DW_TYPE_VALUE ||
+        (c = AddCtrl(base, regs, "")) == NULL) {
+        OsUnmapMmio(regs, 0x1000);
+        return FALSE;
+    }
+    UsbFormat(c->Name, sizeof(c->Name), "%s %s", name, DwHids[k].Hid);
+    UsbMemCpy(c->AcpiName, name, 5);
+    if (route) CopyAcpiPath(c->ControllerPath, sizeof(c->ControllerPath), route);
+    c->ClkMhz = DwHids[k].Mhz;
+    c->Kind = DwHids[k].Kind;
+    c->Priv = priv;
+    c->Rst = rst;
+    DwInit(c, DwHids[k].Kind);
+    return TRUE;
+}
+#endif
+
+static ULONG NameLength(const char *s)
+{
+    ULONG n = 0;
+
+    while (s[n]) n++;
+    return n;
+}
+
 static void AcpiScan(void)
 {
     int ti, ci;
     const ACPI_TABLE *t;
     BOOLEAN filtered = FilterAddresses();
 
+    NLiteral = 0;
     /* Build the routes anew. A bad duplicate cannot erase a route found
        earlier in this scan. */
     if (filtered) {
@@ -1343,6 +1416,18 @@ static void AcpiScan(void)
                 i += 3 + dl - 1;
                 continue;
             }
+            /* any address in its bytes keeps a controller on the path below */
+            if (T[i] == 0x86 && T[i + 1] == 9 && T[i + 2] == 0 && T[i + 3] <= 1 &&
+                GET32(T + i + 4) != 0 && DeviceAt(T, len, i, &d)) {
+                ULONG k;
+                DevHid(T, &d, hid, sizeof(hid));
+                for (k = 0; k < sizeof(DwHids) / sizeof(DwHids[0]); k++) {
+                    if (UsbMemCmp(DwHids[k].Hid, hid, NameLength(DwHids[k].Hid) + 1)) continue;
+                    if (NLiteral < MAX_LITERAL) Literal[NLiteral] = AmlDevicePath(T + d.Body);
+                    NLiteral++;
+                    break;
+                }
+            }
             /* Memory32Fixed of a DesignWare controller device */
             if (T[i] == 0x86 && T[i + 1] == 9 && T[i + 2] == 0 && GET32(T + i + 4) >= 0x10000000UL &&
                 GET32(T + i + 8) >= 0x100 && GET32(T + i + 8) <= 0x10000 && DeviceAt(T, len, i, &d)) {
@@ -1358,10 +1443,8 @@ static void AcpiScan(void)
                     ULONG n = 0;
                     while (h[n] && h[n] == hid[n]) n++;
                     if (h[n] == 0 && hid[n] == 0) {
-                        UCHAR *regs;
                         DW_CTRL *c;
                         char route[AML_PATH] = {0};
-                        BOOLEAN old = (BOOLEAN)(DwHids[k].Kind == 1 || DwHids[k].Kind == 2);
                         /* Preserve the descriptor's complete range. */
                         ULONG endOffset = GET32(T + i + 4) - base + GET32(T + i + 8);
 
@@ -1406,27 +1489,11 @@ static void AcpiScan(void)
                         /* PnP alone supplies controller register windows. */
                         break;
 #endif
-                        regs = (UCHAR *)OsMapMmio(0, base, 0x1000);
-                        if (regs == NULL) {
-                            break;
-                        }
-                        if (old && (MmioRd32(regs + 0x804) & 3) != 3 && MmioRd32(regs + 0x804) != 0xFFFFFFFFUL) {
-                            MmioWr32(regs + 0x804, 3);
-                            OsStallUs(100);
-                        }
-                        if (MmioRd32(regs + DW_COMP_TYPE) != DW_TYPE_VALUE ||
-                            (c = AddCtrl(base, regs, "")) == NULL) {
-                            OsUnmapMmio(regs, 0x1000);
-                            break;
-                        }
-                        UsbFormat(c->Name, sizeof(c->Name), "%s %s", d.Name, hid);
-                        UsbMemCpy(c->AcpiName, d.Name, 5);
-                        if (filtered) CopyAcpiPath(c->ControllerPath, sizeof(c->ControllerPath), route);
-                        c->ClkMhz = DwHids[k].Mhz;
-                        c->Kind = DwHids[k].Kind;
-                        c->Priv = old ? 0x800 : 0;
-                        c->Rst = 3;
-                        DwInit(c, DwHids[k].Kind);
+#ifndef PLAT_I2C_WDM
+                        /* the private registers of kind 3 must be in the range */
+                        if (DwHids[k].Kind == 3 && GET32(T + i + 8) < 0x208) break;
+                        AddAcpiCtrl(base, k, d.Name, filtered ? route : NULL, FALSE);
+#endif
                         break;
                     }
                 }
@@ -1641,6 +1708,115 @@ static int DsmReg(const DW_CTRL *ctrl, const char *path, USHORT *reg)
     }
     *reg = (USHORT)v;
     return AML_OK;
+}
+
+/* The first Memory32Fixed of an evaluated resource buffer, by the rules
+   resolve() of the 9x dwi2c.c has for it: a page of its own, at least 4 KB, no
+   wrap at 4 GB, not in the range of another controller. Of the bounds the scan of
+   the bytes has, the lower limit and the largest length apply too. */
+static BOOLEAN EvaluatedWindow(const AML_VAL *value, ULONG *base, ULONG *length)
+{
+    const UCHAR *p = value->Buf;
+    ULONG i = 0, n, b, l;
+
+    if (value->Kind != AMLV_BUF || p == NULL) return FALSE;
+    while (i < value->Len && (p[i] & 0xF8) != 0x78) {
+        n = 1 + (p[i] & 7);
+        if (p[i] & 0x80) {
+            if (value->Len - i < 3) return FALSE;
+            n = 3UL + GET16(p + i + 1);
+        }
+        if (n > value->Len - i) return FALSE;
+        if (p[i] == 0x86 && n == 12 && p[i + 3] <= 1) {
+            b = GET32(p + i + 4);
+            l = GET32(p + i + 8);
+            if (b < 0x10000000UL || (b & 0xFFF) || l < 0x1000 || l > 0x10000 || b > 0xFFFFFFFFUL - (l - 1) ||
+                !CheckControllerRanges(&PciRanges, NULL, b, (ULONGLONG)b + l) ||
+                !CheckControllerRanges(&AcpiRanges, NULL, b, (ULONGLONG)b + l)) return FALSE;
+            for (n = 0; n < (ULONG)NForbid; n++)
+                if (Forbid[n] >= b && Forbid[n] - b < l) return FALSE;
+            *base = b;
+            *length = l;
+            return TRUE;
+        }
+        i += n;
+    }
+    return FALSE;
+}
+
+/* A controller the bytes give no address for: firmware keeps the address in
+   its NVS memory (reserved in the memory map, so no memory of NT) and _CRS puts
+   it into the buffer. _CRS runs as that of a HID device does: no write reaches
+   the hardware and no controller is read. Whatever fails, the device is left
+   alone. */
+static int EvaluatedController(const char *path, const char *hid, const char *cid, void *ctx)
+{
+    AML_VAL value;
+    ULONGLONG sta = 0xF;
+    ULONG base, length;
+    char name[5];
+    int k, i, result;
+    const int ids = sizeof(DwHids) / sizeof(DwHids[0]);
+    BOOLEAN good;
+
+    (void)ctx;
+    /* Haswell firmware can answer _HID by a method: then _CID names the kind. */
+    for (k = 0; k < ids && !IdIs(hid, DwHids[k].Hid); k++) {}
+    if (k == ids) for (k = 0; k < ids && !IdIs(cid, DwHids[k].Hid); k++) {}
+    if (k == ids || DwHids[k].Kind == 9 || !AmlHasObject(path, "_CRS")) return TRUE;
+    for (i = 0; i < NLiteral; i++)
+        if (SamePath(Literal[i], path)) return TRUE;
+    if (AmlHasObject(path, "_STA")) {
+        result = EvalHidMethod(NULL, path, "_STA", NULL, 0, &value);
+        good = (BOOLEAN)(result == AML_OK && AmlAsInt(&value, &sta) && (sta & 1));
+        AmlFree(&value);
+        if (!good) {
+            if (result != AML_OK) UsbLog(LOG_INFO, "acpi: %s: _STA not readable, controller left alone\n", path);
+            return TRUE;
+        }
+    }
+    result = EvalHidMethod(NULL, path, "_CRS", NULL, 0, &value);
+    good = (BOOLEAN)(result == AML_OK && EvaluatedWindow(&value, &base, &length));
+    AmlFree(&value);
+    if (!good) {
+        UsbLog(LOG_INFO, "acpi: %s: no usable address from _CRS, controller left alone\n", path);
+        return TRUE;
+    }
+    for (i = 0; path[i]; i++) {}
+    if (i < 4) return TRUE;
+    UsbMemCpy(name, path + i - 4, 5);
+    if (FilterAddresses()) RememberRange(&AcpiRanges, base, length, NO_PCI_ADDRESS, path);
+    if (!Owned(base)) return TRUE;
+    for (i = 0; i < NCtrl; i++) {
+        DW_CTRL *c = Ctrls[i];
+
+#ifdef PLAT_I2C_WDM
+        if (c->AssignedBase != base) continue;
+#else
+        if (c->Phys > base ? c->Phys - base < length : base != c->Phys && base - c->Phys < c->Window)
+            return TRUE;                    /* one inside the other */
+        if (c->Phys != base) continue;
+#endif
+        if (!c->Pci && !c->ControllerPath[0]) {
+            CopyAcpiPath(c->ControllerPath, sizeof(c->ControllerPath), path);
+            UsbMemCpy(c->AcpiName, name, 5);
+        }
+        return TRUE;
+    }
+#ifndef PLAT_I2C_WDM
+    /* Nobody has claimed this page for us: it must not be memory. */
+    if (base < UsbPciHoleBottom()) {
+        UsbLog(LOG_INFO, "acpi: %s: %08x is memory, controller left alone\n", path, base);
+        return TRUE;
+    }
+    if (AddAcpiCtrl(base, k, name, FilterAddresses() ? path : NULL, TRUE)) Ctrls[NCtrl - 1]->Window = length;
+#endif
+    return TRUE;
+}
+
+static void EvaluatedControllers(void)
+{
+    if (NLiteral <= MAX_LITERAL) AmlForEachDevice(EvaluatedController, NULL);
 }
 
 static void AddAmlCand(const I2C_CAND *src)
@@ -2053,6 +2229,69 @@ static void AmlScan(BOOLEAN First)
 }
 
 
+#ifdef PLAT_THC
+/* The firmware data of a Touch Host Controller (record 0010, section 6) and its
+   start. Nothing of the function is touched before all of it has passed. */
+static void BindThc(void)
+{
+    int i;
+
+    for (i = 0; i < NCtrl; i++) {
+        DW_CTRL *c = Ctrls[i];
+        AML_VAL icrs, isub;
+        THC_FIRMWARE fw;
+        const char *path;
+        I2C_CAND *cd;
+        USHORT reg = 0;
+        BOOLEAN ok;
+
+        if (c->Thc == NULL) continue;
+        c->Gone = TRUE;
+        if (ThcDead(c->Thc)) continue;
+        if (OsGetConfig("I2cHidAml", 1) == 0 || NCand >= MAX_CAND) continue;
+        /* none for a function that two devices claim */
+        path = AmlPciDevicePath(c->Bus, c->Dev, c->Fn);
+        if (path == NULL || !path[0] || !CopyAcpiPath(c->ControllerPath, sizeof(c->ControllerPath), path)) {
+            UsbLog(LOG_INFO, "i2c: THC %04x has no ACPI device of its own, left alone\n", c->Device);
+            continue;
+        }
+        UsbMemSet(&icrs, 0, sizeof(icrs));
+        UsbMemSet(&isub, 0, sizeof(isub));
+        ok = (BOOLEAN)(DsmReg(c, c->ControllerPath, &reg) == AML_OK &&
+                       EvalHidMethod(c, c->ControllerPath, "ICRS", NULL, 0, &icrs) == AML_OK &&
+                       EvalHidMethod(c, c->ControllerPath, "ISUB", NULL, 0, &isub) == AML_OK &&
+                       icrs.Kind == AMLV_BUF && isub.Kind == AMLV_BUF &&
+                       ThcFirmwareCheck(c->Device, icrs.Buf, icrs.Len, isub.Buf, isub.Len, &fw));
+        AmlFree(&icrs);
+        AmlFree(&isub);
+        if (!ok) {
+            UsbLog(LOG_INFO, "i2c: THC %04x: no usable _DSM, ICRS or ISUB, left alone\n", c->Device);
+            continue;
+        }
+        fw.DescriptorRegister = reg;
+        if (AmlHasObject(c->ControllerPath, "_RST"))
+            UsbLog(LOG_INFO, "i2c: THC %04x: the firmware has a device reset that is not used\n", c->Device);
+        if (!ThcStart(c->Thc, &fw)) continue;
+        c->Gone = FALSE;
+        cd = &Cands[NCand++];
+        UsbMemSet(cd, 0, sizeof(*cd));
+        cd->Addr = (UCHAR)fw.Address;
+        cd->Fast = (UCHAR)(fw.SpeedHz >= 400000);
+        cd->NRegs = 1;
+        cd->Regs[0] = reg;
+        cd->FromAcpi = 1;
+        UsbMemCpy(cd->Hid, "PNP0C50", 8);
+        CopyAcpiPath(cd->Path, sizeof(cd->Path), c->ControllerPath);
+        CopyAcpiPath(cd->CtrlPath, sizeof(cd->CtrlPath), c->ControllerPath);
+#ifdef PLAT_NT_ACPI_IDENTITY
+        cd->Node.table = ACPI_IDENT_NONE;
+        cd->IdentityIndex = ACPI_IDENT_NONE;
+        CopyAcpiPath(cd->Route, sizeof(cd->Route), c->ControllerPath);
+#endif
+    }
+}
+#endif
+
 /* The inventory remains stable once the provider is published. */
 static volatile BOOLEAN BusRunning, BusAwake;
 #ifdef I2C_MUTEX
@@ -2299,6 +2538,7 @@ void I2cControllerInit(void)
 #endif
     if (acpi) {
         AcpiScan();
+        EvaluatedControllers();
         if (FilterAddresses()) {
             int kept = 0;
             for (i = 0; i < NCand; i++) {
@@ -2327,8 +2567,14 @@ void I2cControllerInit(void)
 #else
     if (acpi) AmlScan(FALSE);
 #endif
+#ifdef PLAT_THC
+    if (acpi) BindThc();
+#endif
     for (i = 0; i < NCtrl; i++) {
         DW_CTRL *c = Ctrls[i];
+#ifdef PLAT_THC
+        if (c->Thc != NULL) continue;
+#endif
         UsbLog(LOG_INFO, "i2c: DesignWare I2C controller %s%s%s at %08x, FIFO %u/%u, %u MHz%s\n", c->Name,
                c->AcpiName[0] ? " = " : "", c->AcpiName, c->Phys, c->TxDepth, c->RxDepth, c->ClkMhz,
                c->BiosFast ? ", fast mode set by the firmware" : "");
@@ -2349,6 +2595,16 @@ static BOOLEAN RestoreController(DW_CTRL *c)
 {
     const char *path = c->WakePath[0] ? c->WakePath : c->ControllerPath;
 
+#ifdef PLAT_THC
+    if (c->Thc != NULL) {
+        /* one that does not come back is tried again by ThcService, with its
+           growing rests: each try can take a second */
+        ThcStart(c->Thc, NULL);
+        c->Gone = ThcDead(c->Thc);
+        if (c->Gone) c->WakeRetries = 0;
+        return (BOOLEAN)!c->Gone;
+    }
+#endif
     c->Gone = TRUE;
     RunControllerPower(c, path, "_PS0");
 #ifndef PLAT_I2C_WDM
@@ -2405,6 +2661,9 @@ static void BusRelease(void)
 
 static BOOLEAN ControllerReady(const DW_CTRL *c)
 {
+#ifdef PLAT_THC
+    if (c->Thc != NULL && ThcDead(c->Thc)) return FALSE;
+#endif
     return (BOOLEAN)(BusRunning && BusAwake && c->Ready);
 }
 
@@ -2488,6 +2747,9 @@ static int BusOpen(int Controller, int Candidate, UCHAR Address,
 #endif
     }
     if (Address > 0x7F) goto done;
+#ifdef PLAT_THC
+    if (c->Thc != NULL && c->Owner != NULL) goto done;
+#endif
     t = (I2C_TARGET *)OsAlloc(sizeof(*t));
     if (t == NULL) {
         result = I2C_ERR;
@@ -2513,6 +2775,9 @@ static int BusOpen(int Controller, int Candidate, UCHAR Address,
         Info->RegisterCount = cd->NRegs;
         UsbMemCpy(Info->Registers, cd->Regs, sizeof(Info->Registers));
     }
+#ifdef PLAT_THC
+    if (c->Thc != NULL) c->Owner = t;       /* one input queue, one reader */
+#endif
     BusReference();
     *Target = t;
     result = I2C_OK;
@@ -2524,6 +2789,9 @@ done:
 
 static void DrainRead(DW_CTRL *c)
 {
+#ifdef PLAT_THC
+    if (c->Thc != NULL) return;             /* nothing is under way between two calls */
+#endif
     if (c->Busy) {
         UCHAR tmp[64];
         DwCollect(c, tmp, c->BusyLen, TRUE);
@@ -2535,6 +2803,19 @@ static void BusClose(I2C_TARGET *Target)
 {
     DW_CTRL *c = Target->Ctrl;
 
+#ifdef PLAT_THC
+    if (c->Thc != NULL) {
+        ACQUIRE(c->Lock);                   /* also while it sleeps or is gone */
+        if (c->Owner == Target) {
+            if (ControllerReady(c)) ThcDrain(c->Thc);
+            c->Owner = NULL;
+        }
+        RELEASE(c->Lock);
+        OsFree(Target);
+        BusRelease();
+        return;
+    }
+#endif
     if (EnterController(c)) {
         if (c->Owner == Target) DrainRead(c);
         RELEASE(c->Lock);
@@ -2552,6 +2833,10 @@ static int BusWriteRead(I2C_TARGET *t, BOOLEAN Fast, const UCHAR *W, ULONG Wl,
     if (!EnterController(c)) return I2C_NOT_READY;
     if (Wl > 65535 || Rl > 65535 || (Wl && W == NULL) || (Rl && R == NULL)) {
         r = I2C_ERR;
+#ifdef PLAT_THC
+    } else if (c->Thc != NULL) {
+        r = ThcTransfer(c->Thc, W, Wl, R, Rl);
+#endif
     } else {
         DrainRead(c);
         r = DwXfer(c, t->Addr, Fast, W, Wl, R, Rl);
@@ -2570,6 +2855,28 @@ static int BusRead(I2C_TARGET *t, BOOLEAN Fast, UCHAR *Buf, ULONG Len)
     return BusWriteRead(t, Fast, NULL, 0, Buf, Len);
 }
 
+#ifdef PLAT_THC
+/* The node has no I2cSerialBus and its power belongs to acpi.sys: what the
+   client asks is answered from what the start read. */
+static int ThcEvaluate(const DW_CTRL *c, const I2C_CAND *cd, I2C_METHOD Method, I2C_METHOD_RESULT *Result)
+{
+    if (Method >= I2C_PS0) return I2C_OK;
+    if (Result == NULL) return I2C_NO_TARGET;
+    UsbMemSet(Result, 0, sizeof(*Result));
+    if (Method == I2C_STA) {
+        Result->Sta = 0xF;
+    } else if (Method == I2C_DSM) {
+        Result->DescriptorRegister = cd->Regs[0];
+    } else {
+        Result->Crs.NI2c = 1;
+        Result->Crs.I2c[0].Addr = cd->Addr;
+        Result->Crs.I2c[0].Speed = cd->Fast ? 400000 : 100000;
+        CopyAcpiPath(Result->Crs.I2c[0].Ctrl, sizeof(Result->Crs.I2c[0].Ctrl), c->ControllerPath);
+    }
+    return I2C_OK;
+}
+#endif
+
 static int BusEvaluate(I2C_TARGET *t, I2C_METHOD Method, I2C_METHOD_RESULT *Result)
 {
     static const char *const methods[] = { "_STA", "_CRS", "_DSM", "_PS0", "_PS3", "_INI" };
@@ -2581,6 +2888,12 @@ static int BusEvaluate(I2C_TARGET *t, I2C_METHOD Method, I2C_METHOD_RESULT *Resu
     if (!EnterController(c)) return I2C_NOT_READY;
     if (cd == NULL || !cd->Path[0] || (unsigned)Method >= sizeof(methods) / sizeof(methods[0]))
         goto done;
+#ifdef PLAT_THC
+    if (c->Thc != NULL) {
+        r = ThcEvaluate(c, cd, Method, Result);
+        goto done;
+    }
+#endif
 #ifdef PLAT_I2C_WDM
     if (Method == I2C_INI) goto done;
 #endif
@@ -2620,6 +2933,16 @@ static int BusGpio(I2C_TARGET *t, I2C_GPIO_OP Op, BOOLEAN *Value)
     int r = I2C_NO_TARGET;
 
     if (!EnterController(c)) return I2C_NOT_READY;
+#ifdef PLAT_THC
+    if (c->Thc != NULL) {
+        if (Op == I2C_GPIO_INTERRUPT && Value != NULL) {
+            *Value = ThcPending(c->Thc);
+            r = ThcDead(c->Thc) ? I2C_NOT_READY : I2C_OK;
+        }
+        RELEASE(c->Lock);
+        return r;
+    }
+#endif
     /* GPIO controllers can be shared by multiple I2C controllers. */
     ACQUIRE(AmlLock);
     if (Op == I2C_GPIO_INTERRUPT && t->IntReady && Value != NULL) {
@@ -2675,6 +2998,14 @@ static int BusPoll(I2C_TARGET *t, I2C_POLL_OP Op, UCHAR *Buf, ULONG Len)
     int r = I2C_IDLE;
 
     if (!EnterController(c)) return I2C_NOT_READY;
+#ifdef PLAT_THC
+    if (c->Thc != NULL) {
+        if (Op == I2C_POLL_DRAIN) ThcDrain(c->Thc);
+        else if (Op == I2C_POLL_START && Len != 0 && Len <= 512 && Buf != NULL) r = ThcInput(c->Thc, Buf, Len);
+        RELEASE(c->Lock);
+        return r;
+    }
+#endif
     if (Op == I2C_POLL_DRAIN) {
         if (c->Owner == t) DrainRead(c);
     } else if (Op == I2C_POLL_COLLECT) {
@@ -2700,6 +3031,12 @@ static int BusPoll(I2C_TARGET *t, I2C_POLL_OP Op, UCHAR *Buf, ULONG Len)
 
 static int BusState(I2C_TARGET *t)
 {
+#ifdef PLAT_THC
+    if (BusRunning && BusAwake && t->Ctrl->Thc != NULL) {
+        if (ThcLost(t->Ctrl->Thc)) return I2C_WAKE_FAILED;
+        if (!ThcUp(t->Ctrl->Thc)) return I2C_NOT_READY;
+    }
+#endif
     if (ControllerReady(t->Ctrl)) return I2C_OK;
     if (BusRunning && BusAwake && t->Ctrl->WakeFailed) return I2C_WAKE_FAILED;
     return I2C_NOT_READY;
@@ -2757,9 +3094,17 @@ void I2cControllerSuspend(void)
    AML and the guarded BAR / hardware restore have finished. */
 static void RetryController(DW_CTRL *c)
 {
-    ACQUIRE(AmlLock);
-    c->Ready = RestoreController(c);
-    RELEASE(AmlLock);
+#ifdef PLAT_THC
+    /* no AML in it, and the lines of the other controllers need that lock */
+    if (c->Thc != NULL) {
+        c->Ready = RestoreController(c);
+    } else
+#endif
+    {
+        ACQUIRE(AmlLock);
+        c->Ready = RestoreController(c);
+        RELEASE(AmlLock);
+    }
     if (c->Ready) {
         c->WakeRetries = 0;
     } else {
@@ -2811,6 +3156,13 @@ void I2cControllerService(void)
     for (i = 0; i < NCtrl; i++) {
         DW_CTRL *c = Ctrls[i];
 
+#ifdef PLAT_THC
+        if (c->Ready && c->Thc != NULL && !ThcUp(c->Thc)) {
+            ACQUIRE(c->Lock);
+            if (ControllerReady(c)) ThcService(c->Thc);
+            RELEASE(c->Lock);
+        }
+#endif
         if (c->Ready) continue;
         ACQUIRE(c->Lock);
         if (BusRunning && BusAwake && c->WakeRetries != 0 &&
@@ -2880,8 +3232,9 @@ int I2cControllerAssign(ULONGLONG RawBase, UCHAR *Registers, ULONG Length,
         }
         reset = Kind ? 3 : 7;
         priv = Kind ? 0x800 : Clock ? 0x200 : 0;
-    } else if (Kind) {
-        priv = 0x800;
+    } else {
+        priv = KindPriv(Kind);
+        reset = KindReset(Kind);
     }
     if (priv && Length < priv + 8) return -1;
     /* Reset only known LPSS windows. Unclassified PCI functions must
@@ -2913,6 +3266,42 @@ int I2cControllerAssign(ULONGLONG RawBase, UCHAR *Registers, ULONG Length,
     DwInit(c, Kind);
     return NCtrl - 1;
 }
+
+#ifdef PLAT_THC
+/* No register is touched here: the start follows when the tables are read. */
+int I2cControllerAssignThc(ULONGLONG RawBase, UCHAR *Registers, ULONG Length,
+                           ULONG PciKey, USHORT Device, void *Pdo)
+{
+    DW_CTRL *c;
+    THC *thc;
+    int i;
+
+    if (GetMode() == 0 || NCtrl == MAX_CTRL || RawBase > ~(ULONGLONG)0 - Length) return -1;
+    for (i = 0; i < NCtrl; i++) {
+        c = Ctrls[i];
+        if (RawBase < c->AssignedBase + c->AssignedLength && c->AssignedBase < RawBase + Length) return -1;
+    }
+    thc = ThcAssign(Registers, RawBase, Length, PciKey, Device, Pdo);
+    if (thc == NULL) return -1;
+    c = AddCtrl(RawBase, Registers, "THC");
+    if (c == NULL) return -1;
+    c->Thc = thc;
+    c->Pci = TRUE;
+    c->Bus = (UCHAR)(PciKey >> 8);
+    c->Dev = (UCHAR)((PciKey >> 3) & 31);
+    c->Fn = (UCHAR)(PciKey & 7);
+    c->Device = Device;
+    c->Vendor = 0x8086;
+    c->AssignedLength = Length;
+    c->Gone = TRUE;
+    return NCtrl - 1;
+}
+
+void I2cControllerGone(int Controller)
+{
+    if (Controller >= 0 && Controller < NCtrl && Ctrls[Controller]->Thc != NULL) ThcGone(Ctrls[Controller]->Thc);
+}
+#endif
 
 BOOLEAN I2cControllerChild(int Controller, int Candidate, UCHAR *Address)
 {
@@ -2957,9 +3346,20 @@ void I2cControllerDeviceOff(int Controller, BOOLEAN PowerDown)
     DW_CTRL *c = Ctrls[Controller];
     BOOLEAN ready = c->Ready;
 
+#ifdef PLAT_THC
+    if (c->Thc != NULL) ThcLeave(c->Thc, TRUE);
+#endif
     c->Ready = FALSE;
     ACQUIRE(c->Lock);
     c->WakeRetries = 0;
+#ifdef PLAT_THC
+    if (c->Thc != NULL) {
+        ThcStop(c->Thc);
+        ready = FALSE;
+        ThcForget(c->Thc);
+        if (!PowerDown) ThcDetach(c->Thc);
+    }
+#endif
     if (PowerDown && ready) {
         const char *path = c->WakePath[0] ? c->WakePath : c->ControllerPath;
 
@@ -2982,6 +3382,9 @@ void I2cControllerDeviceOn(int Controller)
     DW_CTRL *c = Ctrls[Controller];
 
     ACQUIRE(c->Lock);
+#ifdef PLAT_THC
+    if (c->Thc != NULL && c->Regs != NULL) ThcLeave(c->Thc, FALSE);
+#endif
     if (BusRunning && c->Regs != NULL && !c->Ready) {
         c->WakeRetries = WAKE_RETRIES;
         RetryController(c);

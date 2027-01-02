@@ -203,6 +203,38 @@ static ULONG RlHoleBottom(ULONG *mcLo, ULONG *mcHi)
     return bottom;
 }
 
+/* the same for a caller that moves nothing: the lowest memory BAR in use on
+   bus 0 is read, no BAR is sized. When nothing tells where memory ends, no
+   address counts as being above it. */
+static ULONG PciHoleBottom(void)
+{
+    ULONG dev, fn, off, lo, hi;
+
+    g_RlLowest = 0xFFFFFFF0UL;
+    for (dev = 0; dev < 32; dev++) {
+        for (fn = 0; fn < 8; fn++) {
+            ULONG id = RL_CFG32(0, dev, fn, 0), type;
+            if (id == 0xFFFFFFFFUL || id == 0) {
+                if (fn == 0) break;
+                continue;
+            }
+            type = RL_CFG32(0, dev, fn, 0x0C) >> 16;
+            for (off = 0x10; (RL_CFG32(0, dev, fn, 0x04) & 0x0002) && off <= ((type & 0x7F) == 0 ? 0x24UL : (type & 0x7F) == 1 ? 0x14UL : 0); off += 4) {
+                ULONG bar = RL_CFG32(0, dev, fn, off), high = 0;
+                if (bar & 1) continue;
+                if ((bar & 6) == 4) {
+                    off += 4;
+                    high = RL_CFG32(0, dev, fn, off);
+                }
+                bar &= ~0xFUL;
+                if (bar >= 0x04000000UL && high == 0 && bar < g_RlLowest) g_RlLowest = bar;
+            }
+            if (fn == 0 && !(type & 0x80)) break;
+        }
+    }
+    return RlHoleBottom(&lo, &hi);
+}
+
 static BOOLEAN RlUnclaimed(ULONG pa, ULONG size)
 {
     volatile ULONG *va;

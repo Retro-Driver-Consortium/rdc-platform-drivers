@@ -14,6 +14,7 @@ You do not need to download anything here to use a touch pad, touch screen or ke
 ## Supported hardware
 
 - Intel (LPSS) and AMD DesignWare I2C controllers
+- Intel Touch Host Controllers of Lunar Lake and later processors, in I2C mode: touch screens and pens on 64-bit Windows XP, Server 2003 and 7
 - The GPIO pins that I2C devices use for their interrupts
 - ACPI tables, to find the devices on the I2C bus
 
@@ -38,7 +39,7 @@ USB, disk, audio and card reader drivers are not covered here.
 |---|---|
 | `src/` | The drivers, by kind, with their tests; `src/host/` holds the drivers for each Windows line |
 | `include/` | The interfaces that other drivers use |
-| `free/` | Built drivers, listed in `SHA256.TXT` |
+| `free/` | Built drivers, listed in `SHA256.TXT`. `WIN4G.VXD` there is WINUSB 1.4's built file, not built from this source |
 | `docs/` | User guides, design records, test records, issues, provenance |
 
 ## Documentation

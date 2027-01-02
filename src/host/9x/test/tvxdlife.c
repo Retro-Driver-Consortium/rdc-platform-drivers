@@ -441,7 +441,7 @@ static const char *mock_options_read_fail;
 static int mock_restore_marker_fail_after_loader;
 static const char *mock_adopt_fail_value;
 static u32 mock_drop_problem_node, mock_gone_pci, mock_pci_window[4];
-static plat_u32 mock_pci_bar[4];
+static plat_u32 mock_pci_bar[4], mock_pci_bar_hi[4], mock_move_hi;
 static unsigned mock_pci_device;
 static int n_cm_status, n_cm_alloc;
 static int mock_pci_refresh_fail;
@@ -520,6 +520,10 @@ u32 __cdecl cm_get_alloc_log_conf(struct cmconfig *c, u32 dn, u32 flags)
     (void)flags;
     if (mock_context == 1 || mock_context == 2 || crit_depth) n_bad_context++;
     n_cm_alloc++;
+    if (mock_move_hi) {                 /* the BAR moves while the allocation is asked for */
+        mock_pci_bar_hi[0] = mock_move_hi;
+        mock_move_hi = 0;
+    }
     if (mock_log_conf_fail) return CR_FAILURE;
     if (p && p->kind == PK_PCI && p->bdf >= 0xA8 && p->bdf <= 0xAB) {
         u32 window = mock_pci_window[p->bdf - 0xA8];
@@ -1031,6 +1035,10 @@ static int mock_stop_owner(u32 bdf, int hw)
     return 1;
 }
 #ifdef WIN9X
+static int n_firmware_wakes;
+static int wake_recheck, n_firmware_late;
+void core_pnp_firmware_wake(int recheck) { n_firmware_wakes++; wake_recheck = recheck; }
+void core_pnp_firmware_late(void) { n_firmware_late++; }
 int core_pnp_stop(u32 bdf, int hw)
 {
     return real_i2c ? real_core_pnp_stop(bdf, hw) : mock_stop_owner(bdf, hw);
@@ -1115,6 +1123,7 @@ int PLAT_CALL pci_fill(struct pcidev *d, int bus, int dev, int fn)
         d->cls = 0x0C;
         d->sub = 0x80;
         d->bar[0] = mock_pci_bar[fn];
+        d->bar[1] = mock_pci_bar_hi[fn];
     }
     return 0;
 }
@@ -1177,8 +1186,21 @@ static int reserved_image_exit(void)
 #undef i2cif_reserve_exit
 #undef i2cif_image_busy
 #ifdef WIN9X
+static int mock_cannot_stop;
+static int checked_can_stop(u32 id) { return (!mock_cannot_stop || id != 0x10000UL) && i2cif_can_stop(id); }
+#define i2cif_can_stop checked_can_stop
 #include "../vxd/pnp.c"
+#undef i2cif_can_stop
 #include "../vxd/pnpin.c"
+/* pnpboot.c has its own test, tpnpboot.c */
+static int mock_boot_wanted = 1, n_boot_asked, n_boot_started, n_boot_stopped, mock_boot_holds;
+int pkg_boot_named(void) { return mock_boot_wanted; }
+int pkg_boot_wanted(void) { n_boot_asked++; return mock_boot_wanted; }
+void pkg_boot_started(u32 dn, const char *id) { (void)dn; (void)id; n_boot_started++; }
+void pkg_boot_stopped(u32 dn) { (void)dn; n_boot_stopped++; }
+int pkg_boot_holds(u32 dn) { (void)dn; return mock_boot_holds; }
+int plat_i2c_off(const char *hid, u32 uid) { (void)hid; (void)uid; return 0; }
+int plat_i2c_window(u32 base, u32 len, int power) { (void)power; (void)base; (void)len; return 1; }
 #endif
 
 #ifdef WIN9X
@@ -1739,6 +1761,79 @@ static void test_batch_timeout_failure(void)
     n_pci_started = 0;
     fire_batch();
     check(!p->started && !n_pci_started, "PCI batch: stopping a pending node prevents startup");
+    pnp_init();
+}
+
+/* A controller whose 64-bit BAR stands above 4 GB gets a problem and no retry. */
+static void test_i2c_above_4g(void)
+{
+    struct pnode *p[2];
+    int i;
+    pnp_init();
+    pnp_active = mock_i2c = 1;
+    memset(pci_starts, 0, sizeof(pci_starts));
+    core_up = started = poll_timer = 1;
+    for (i = 0; i < 2; i++) {
+        p[i] = pnp_node_alloc();
+        p[i]->dn = 0x7300 + i;
+        p[i]->kind = PK_PCI;
+        strcpy(p[i]->id, "PCI\\VEN_8086&DEV_1234");
+        p[i]->bdf = 0xA8 + i;
+        mock_pci_bar[i] = 0xF1201004UL + i * 0x2000UL;
+        pci_result[i] = 1;
+    }
+    mock_pci_bar_hi[0] = 0x40;
+    mock_pci_window[0] = 0;
+    mock_pci_window[1] = 0xF1203000UL;
+    n_private_problem = 0;
+    check(vxd_cmconfig(DDK_CONFIG_START, 0, p[0]->dn, 0, 0) == CR_FAILURE && !p[0]->started && !p[0]->retry_pci,
+          "I2C: a start with the registers above 4 GB fails");
+    vxd_cmconfig(DDK_CONFIG_START, 0, p[1]->dn, 0, 0);
+    fire_batch();
+    check(!pci_starts[0] && !p[0]->started && !n_private_problem, "I2C: and nothing is tried");
+    check(p[1]->started == 2 && pci_starts[1] == 1 && !restart_pci,
+          "I2C: the other controller starts and nothing is left to retry");
+    for (i = 0; i < 4; i++) {
+        ms_base += 500;
+        pnp_tick();
+    }
+    check(!n_private_problem && !pci_starts[0], "I2C: a controller above 4 GB is not tried again");
+    mock_pci_window[0] = 0xF1201000UL;      /* an entry that lost its upper half */
+    check(vxd_cmconfig(DDK_CONFIG_START, 0, p[0]->dn, 0, 0) == CR_FAILURE, "I2C: its start fails alike");
+    mock_pci_bar_hi[0] = 0;                 /* moved up only after the start was taken */
+    vxd_cmconfig(DDK_CONFIG_START, 0, p[0]->dn, 0, 0);
+    mock_pci_bar_hi[0] = 0x40;
+    fire_batch();
+    check(n_private_problem == 1 && !pci_starts[0], "I2C: the low half of an allocation does not hide the upper");
+    mock_pci_bar_hi[0] = 0;                 /* moved below, as WIN4G.VXD does */
+    vxd_cmconfig(DDK_CONFIG_START, 0, p[0]->dn, 0, 0);
+    fire_batch();
+    check(n_private_problem == 1 && p[0]->started == 2 && pci_starts[0] == 1,
+          "I2C: a controller moved below 4 GB starts");
+    mock_pci_bar_hi[0] = 0x40;              /* moved up while it is open, without a stop */
+    i = pci_sw_stops[0];
+    check(vxd_cmconfig(DDK_CONFIG_START, 0, p[0]->dn, 0, 0) == CR_FAILURE && pci_sw_stops[0] == i + 1 && !p[0]->started,
+          "I2C: a failed start closes the controller an earlier start opened");
+    mock_pci_bar_hi[0] = 0;
+    vxd_cmconfig(DDK_CONFIG_START, 0, p[0]->dn, 0, 0);
+    fire_batch();
+    pci_starts[0] = 1;
+    vxd_cmconfig(DDK_CONFIG_STOP, 0, p[0]->dn, 0, 0);
+    vxd_cmconfig(DDK_CONFIG_START, 0, p[0]->dn, 0, 0);
+    mock_move_hi = 0x40;
+    fire_batch();
+    check(pci_starts[0] == 1 && p[0]->started == 1 && restart_pci,
+          "I2C: a BAR that moves during the allocation query is read again");
+    mock_pci_window[0] = 0;
+    ms_base += 500;
+    pnp_tick();
+    check(pci_starts[0] == 1 && !p[0]->started && n_private_problem == 2,
+          "I2C: and above 4 GB it gives the devnode its problem");
+    mock_pci_bar_hi[0] = 0;
+    mock_i2c = 0;
+    memset(mock_pci_bar, 0, sizeof(mock_pci_bar));
+    memset(mock_pci_window, 0, sizeof(mock_pci_window));
+    memset(pci_result, 0, sizeof(pci_result));
     pnp_init();
 }
 
@@ -2545,6 +2640,72 @@ static void test_win95_static_boot(void)
     mock_boot_options = NULL;
     vxd_control(0x06, VMH, 0, 0, 0);
     vmm_heap_free(owned_cb);
+    init_static_test(0x400);
+    cb = NULL;
+    owned_cb = NULL;
+    mock_boot_wanted = 0;
+    mock_boot_options = "/D";
+    check(vxd_control(0x01, VMH, 0, 0, 0) == 0 && n_pnp_init == 1 && !vxd_core_up() && !n_core_init && !poll_timer &&
+          vxd_boot_load() && !vxd_deferred_boot(),
+          "Windows 95: without a controller for it the core stays away");
+    mock_boot_options = NULL;                   /* the profile services are gone by then */
+    check(!vxd_core_start_pnp() && vxd_core_up() && cb && (cb->opts & OPT_DEBUG),
+          "Windows 95: a later start of it has the options of SYSTEM.INI");
+    mock_boot_wanted = 1;
+    vxd_control(0x05, VMH, 0, 0, 0);
+    vxd_control(0x06, VMH, 0, 0, 0);
+    vmm_heap_free(owned_cb);
+    cb = &cb_storage;
+    owned_cb = NULL;
+}
+
+static void test_win32_call(void)
+{
+    u32 p[12];
+    init_static_test(0x400);
+    memset(p, 0, sizeof(p));
+    check(!vxd_control(0x23, 0, 0, (u32)p, NULL), "Win32: open");
+    p[3] = PLAT_IOCTL_NAMED;
+    check(!vxd_control(0x23, 0, 0, (u32)p, NULL) && !vxd_core_up(), "Win32: named, and nothing starts");
+    mock_boot_wanted = 0;
+    check(vxd_control(0x23, 0, 0, (u32)p, NULL) == 1168, "Win32: not named");
+    mock_boot_wanted = 1;
+    p[3]++;
+    check(vxd_control(0x23, 0, 0, (u32)p, NULL) == 50, "Win32: another code");
+    p[3] = 0xFFFFFFFFUL;
+    check(!vxd_control(0x23, 0, 0, (u32)p, NULL), "Win32: close");
+    vxd_control(0x06, VMH, 0, 0, 0);
+}
+
+/* A PC without such a controller: nothing of the core comes up. */
+static void test_static_boot_idle(u32 version)
+{
+    int asked = n_boot_asked;
+    init_static_test(version);
+    cb = NULL;
+    owned_cb = NULL;
+    mock_boot_wanted = 0;
+    vxd_control(0x01, VMH, 0, 0, 0);
+    mock_init_state = SYSSTATE_KERNEL32INITED;
+    fire_batch();
+    check(n_boot_asked == asked + 1 && !n_core_init && !vxd_core_up() && !poll_timer && !batch_timer && !batch_vm_event &&
+          !batch_pending() && !n_private_problem,
+          "static Appy: without a controller for it the core, its memory and its poll stay away");
+    vxd_control(0x31, VMH, 0, 0, 0);
+    vxd_control(0x07, VMH, 0, 0, 0);
+    check(!batch_timer && !batch_pending() && !n_core_init, "static: nor does a later message start it");
+    {
+        struct pnode *p = pnp_node_alloc();
+        p->dn = 0x5558;
+        p->kind = PK_ACPI_I2C;
+        check(vxd_cmconfig(DDK_CONFIG_START, 0, p->dn, 0, 0) == CR_SUCCESS, "static: a device that Windows starts");
+        fire_batch();
+        check(vxd_core_up() && n_core_init == 1, "static: brings the core up all the same");
+    }
+    mock_boot_wanted = 1;
+    vxd_control(0x05, VMH, 0, 0, 0);
+    vxd_control(0x06, VMH, 0, 0, 0);
+    vmm_heap_free(owned_cb);
     cb = &cb_storage;
     owned_cb = NULL;
 }
@@ -2649,7 +2810,7 @@ static void test_static_wait_limit(int if_clear)
 static void test_static_queue_recovery(void)
 {
     struct pnode *firmware;
-    int i, timeouts;
+    int i, k, timeouts;
     u32 clock_step = mock_systime_step;
     init_static_test(0x40A);
     mock_boot_options = "/NOPS2";
@@ -2720,9 +2881,27 @@ static void test_static_queue_recovery(void)
     firmware = pnp_node_alloc();
     firmware->dn = 0x5556;
     firmware->kind = PK_ACPI_I2C;
+    i = n_boot_started;
     check(vxd_cmconfig(DDK_CONFIG_START, 0, firmware->dn, 0, 0) == CR_SUCCESS &&
-          firmware->started == 1,
+          firmware->started == 1 && n_boot_started == i + 1,
           "static recovery: firmware I2C has accepted starts before expiry");
+    i = n_boot_stopped;
+    vxd_cmconfig(DDK_CONFIG_STOP, 0, firmware->dn, 0, 0);
+    check(n_boot_stopped == i + 1 && !firmware->started, "firmware I2C: a stop closes its controller");
+    vxd_cmconfig(DDK_CONFIG_PREREMOVE, 0, firmware->dn, 0, 0);
+    check(n_boot_stopped == i + 2, "firmware I2C: a removal too");
+    pnp_nodes[MAXNODE - 1] = *firmware;
+    forget_node(&pnp_nodes[MAXNODE - 1], 0);
+    memset(&pnp_nodes[MAXNODE - 1], 0, sizeof(pnp_nodes[0]));
+    check(n_boot_stopped == i + 3, "firmware I2C: and a node that Windows has forgotten");
+    for (k = 0; k < 4; k++) {
+        mock_boot_holds = k & 1;
+        mock_cannot_stop = k & 2;
+        check((vxd_cmconfig(DDK_CONFIG_TEST, 0, firmware->dn, 0, 0) == CR_SUCCESS) == (k != 3),
+              "firmware I2C: a client can refuse a stop of one that Windows started");
+    }
+    mock_boot_holds = mock_cannot_stop = 0;
+    vxd_cmconfig(DDK_CONFIG_START, 0, firmware->dn, 0, 0);
     fail_appy = thk_batch_appy;
     mock_timeout_fail = 1;
     fire_batch();
@@ -2733,9 +2912,10 @@ static void test_static_queue_recovery(void)
           firmware->started && !n_private_problem,
           "static recovery: accepted starts are still pending just before expiry across clock wrap");
     mock_systime++;
+    i = n_boot_stopped;
     vxd_control(0x02, VMH, 0, 0, 0);
     check(n_set_timeout == timeouts + 1 && !batch_timer && !batch_vm_event && !vxd_core_up() &&
-          !firmware->started && !firmware->retry_pci &&
+          !firmware->started && !firmware->retry_pci && n_boot_stopped == i + 1 &&
           n_private_problem == 1 && last_problem_dn == firmware->dn,
           "static recovery: expiry completes the firmware I2C start with failure");
     mock_timeout_fail = 0;
@@ -2746,6 +2926,9 @@ static void test_static_queue_recovery(void)
     fire_batch();
     check(vxd_core_up() && n_core_init == 1 && !firmware->started && n_private_problem == 1,
           "static recovery: a later PnP retry starts the core without replaying failed requests");
+    i = n_boot_started;
+    vxd_cmconfig(DDK_CONFIG_START, 0, firmware->dn, 0, 0);
+    check(n_boot_started == i + 1, "firmware I2C: a start with the core up is noted as well");
     vxd_control(0x06, VMH, 0, 0, 0);
 
     init_static_test(0x40A);
@@ -2778,6 +2961,16 @@ static void test_static_queue_recovery(void)
     check(vxd_cmconfig(DDK_CONFIG_START, 0, firmware->dn, 0, 0) == CR_SUCCESS &&
           firmware->started == 1,
           "static recovery: starts accepted before an event-only allocation failure");
+    n_firmware_wakes = 0;
+    vxd_control(0x1A, VMH, 0, 1, 0);
+    check(!n_firmware_wakes, "power: the way into standby is no wake");
+    vxd_control(0x1A, VMH, 0, 2, 0);
+    check(n_firmware_wakes == 1 && wake_recheck, "power: a wake reaches the firmware's controllers, which are checked again");
+    vxd_cmconfig(CONFIG_APM, 7, firmware->dn, 0, 0);
+    check(!n_firmware_late, "power: the way into standby of a device is no wake");
+    vxd_cmconfig(CONFIG_APM, 0x0A, firmware->dn, 0, 0);
+    check(n_firmware_late == 1, "power: its wake starts new tries");
+    n_firmware_wakes = 0;
     fail_appy = thk_batch_appy;
     for (i = 0; i < 125 && batch_timer; i++) {
         mock_systime += 1000;
@@ -3053,6 +3246,10 @@ static void test_amd_dynamic_start(void)
     memset(cb, 0, sizeof(*cb));
     cb->magic = WIN_MAGIC;
     mock_winsys = winsys_checked = 0;
+    check(pkg_devnode_kind("ACPI\\80860F41\\1") == PK_ACPI_I2C && pkg_devnode_kind("ACPI\\INT33C2\\0") == PK_ACPI_I2C &&
+          pkg_devnode_kind("ACPI\\80865AAC\\1") == PK_ACPI_I2C && !pkg_devnode_kind("ACPI\\80865AAE\\1") &&
+          !pkg_devnode_kind("ACPI\\INT33C21\\0") && !pkg_devnode_kind("PCI\\INT33C2\\0"),
+          "I2C: the Intel controllers that public sources name by an ACPI id, and no other");
     mock_new_id = "ACPI\\AMDI0010\\0";
     mock_other_vm = 1;
     check(pnp_new_devnode(dn, 0) == CR_SUCCESS && vxd_cmconfig(DDK_CONFIG_START, 0, dn, 0, 0) == CR_SUCCESS &&
@@ -4008,6 +4205,7 @@ int main(int argc, char **argv)
     test_poll_timeout_failure();
     test_batch_timeout_failure();
     test_large_batch();
+    test_i2c_above_4g();
     test_i2c_owners();
     test_i2c_interface();
     test_i2c_start_cancelled();
@@ -4018,8 +4216,11 @@ int main(int argc, char **argv)
     test_ps2_persistent_backup();
     test_ps2_optional_values();
     test_win95_static_boot();
+    test_win32_call();
     test_static_boot(0x40A);
     test_static_boot(0x45A);
+    test_static_boot_idle(0x40A);
+    test_static_boot_idle(0x45A);
     test_static_wait_limit(0);
     test_static_wait_limit(1);
     test_static_queue_recovery();

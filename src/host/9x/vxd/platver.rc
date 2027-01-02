@@ -8,11 +8,23 @@
 #endif
 
 #if defined(PLAT_NO_INTREE_I2C)
-#define PLAT_FILE_VERSION 0,3,PLAT_FILE_REVISION,0
+#define PLAT_FILE_MINOR 3
 #elif defined(WIN9X)
-#define PLAT_FILE_VERSION 0,2,PLAT_FILE_REVISION,0
+#define PLAT_FILE_MINOR 2
 #else
-#define PLAT_FILE_VERSION 0,1,PLAT_FILE_REVISION,0
+#define PLAT_FILE_MINOR 1
+#endif
+#define PLAT_FILE_VERSION 0,PLAT_FILE_MINOR,PLAT_FILE_REVISION,0
+#define PLAT_TEXT_(x) #x
+#define PLAT_TEXT(x) PLAT_TEXT_(x)
+#define PLAT_FILE_VERSION_TEXT "0." PLAT_TEXT(PLAT_FILE_MINOR) "." PLAT_TEXT(PLAT_FILE_REVISION) ".0"
+
+#if defined(WIN9X)
+#define PLAT_FILE_NAME "PLAT.VXD\0"
+#define PLAT_FILE_DESCRIPTION "PLAT platform driver for Windows 95/98/ME"
+#else
+#define PLAT_FILE_NAME "PLAT.386\0"
+#define PLAT_FILE_DESCRIPTION "PLAT platform driver for Windows 3.x 386 enhanced mode"
 #endif
 
 1 VERSIONINFO
@@ -24,6 +36,20 @@ FILEOS 0x00010001
 FILETYPE 5
 FILESUBTYPE 0x6D41
 BEGIN
+    /* wrc drops the end of a text of 4, 8, 12... characters: such a text carries its own NUL. */
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904e4"
+        BEGIN
+            VALUE "CompanyName", "Retro Driver Consortium"
+            VALUE "FileDescription", PLAT_FILE_DESCRIPTION
+            VALUE "FileVersion", PLAT_FILE_VERSION_TEXT
+            VALUE "InternalName", PLAT_FILE_NAME
+            VALUE "OriginalFilename", PLAT_FILE_NAME
+            VALUE "ProductName", "rdc-platform-drivers\0"
+            VALUE "ProductVersion", PLAT_FILE_VERSION_TEXT
+        END
+    END
     BLOCK "VarFileInfo"
     BEGIN
         VALUE "Translation", 0x0409, 1252

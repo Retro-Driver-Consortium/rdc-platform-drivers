@@ -10,7 +10,7 @@
 #
 src/common/winusb9x/ptp.c src/core/ptp.c dfb4d7d49d4bc78d1adbfbf16654feeec1b9b4c795854a96999b11cb27e673ab
 # Identity collector and aml helpers now shared through src/common/acpiident.
-src/common/winusb9x/acpi.c src/core/acpi.c 52f27a2883a87689be9c3a0fd1257db6f9462daefb7b9eba83a58edfed2b8832
+src/common/winusb9x/acpi.c src/core/acpi.c 0d32abf782db487057144f7e4ecb2c313ae07b6b409fc505375f9d0579fcc20b
 src/common/acpiident/acpi_pnp0c50.inc src/acpiident/acpi_pnp0c50.inc f5a8545b5345094b43c45f93aaca59599769a8a97d73cb54c6b544686f5b5345
 src/common/acpiident/acpi_pkglen.inc src/acpiident/acpi_pkglen.inc 986eabcf4187a87372c15bb129d85f3eabaab76212a489c4764296f538bc7f28
 src/common/acpiident/acpi_name_id.inc src/acpiident/acpi_name_id.inc a98e156add74a700737acaaeb4d57bc8574665b741966120d06ea0b8ef6b9a68
@@ -21,9 +21,9 @@ src/common/acpiident/acpi_ident.inc src/acpiident/acpi_ident.inc 97eda82178b4aa9
 src/common/winusb9x/acpigpio.c src/core/acpigpio.c 209ff08ebba5339075fb32cef39281db89a8db1ebfd71540def23f580ddb40eb
 src/common/winusb9x/acpi_int.h src/core/acpi_int.h 089b7282e28636788fb27f37e6b0eec0be45e5f96ac6bc9ff552302c2709814a
 src/common/acpiident/acpi_ident_types.h src/acpiident/acpi_ident_types.h a1825191c8e37c20f358bd9d887470ef8bbafab5e9e4ef4470eecc46b2fb0331
-src/common/winusb9x/acpi.h src/core/acpi.h 632cd7f6e8988664680d48650e5fb5fd9f02afd5470d0e4b1333d274338dcd18
-src/i2c/i2chid/i2c.c src/core/i2c.c cfaca22c1de4ec3b26cfc2d1ebf20464c8ef7b05d6da480159455a95f205a95c
-src/i2c/i2chid/i2cbus.h src/core/i2cbus.h 61774b7396b45c37d1c19865b0cda99c0071c2b4cb024fa779cab85d2d36e1c6
+src/common/winusb9x/acpi.h src/core/acpi.h 8c25e85b6bc8543184e532a5faffdb99a14230e428293760d06565f2f515715c
+src/i2c/i2chid/i2c.c src/core/i2c.c 1ae137e449254b38eafa2372ea8d4615f8c75a47ef76ac91f28209b2648e8e30
+src/i2c/i2chid/i2cbus.h src/core/i2cbus.h 4851c34743fb7e7bbceb2a1a00698af629f2dbad2f1dc33a9777fe47ecaac638
 src/smbus/smbtp/smbtp.c src/core/smbtp.c 590e3ec247f9e7504f76663c69c5502019346c15f4c085c6b8ea89a6bb2bf669
 src/input/ps2tp/ps2tp.c src/core/ps2tp.c 2898531bcf95664e93756c6cebe0aa9955c9b0124f65e0f47a5367b8ffffa8ba
 src/i2c/i2chid/test/i2ctest.c src/tests/host/tp/i2ctest.c 10257d431ef6d756d8a7b54bd0ccdd82960dbf2dc84ecb16fd34c3d24f5244d5
@@ -35,10 +35,11 @@ src/smbus/smbtp/test/smbtest.c src/tests/host/tp/smbtest.c 29b52578704482e6fa4bc
 src/smbus/smbtp/test/tp.h src/tests/host/tp/tp.h 853d5123c082aa9ada891222aaa2b1fcf102c4eaf7c82a3c898eb733f2fec3b5
 src/input/ps2tp/test/ps2test.c src/tests/host/tp/ps2test.c 0b3386e3b872508f13338db1ae95911984dc13a649ce3a30083ca73232861bea
 src/input/ps2tp/test/tp.h src/tests/host/tp/tp.h 853d5123c082aa9ada891222aaa2b1fcf102c4eaf7c82a3c898eb733f2fec3b5
-src/i2c/i2chid/dwi2c.c src/core/dwi2c.c cf9ca46328fe266808f37d8d4b291dcd700d8b69ad353105d122b2c54eeb384f
+src/i2c/i2chid/dwi2c.c src/core/dwi2c.c 33031856ed425e30d9c55ad8347c80b02c2f753fb7ac0d3cf78984bfe32952d2
 src/host/9x/core/hidmouse.c src/core/hidmouse.c 4326fe43402f0272bcc2f5980e57bc5abce6402ff6f3983c7ad3e52a02600653
-src/i2c/i2chid/test/ownertest.c src/tests/host/tp/ownertest.c 7aaf2614986a8480f4a54e297a11d91f445ca0ca44208a6aef93a409cb8db911
-src/i2c/i2chid/test/resolvetest.c src/tests/host/tp/resolvetest.c 8f2524c9a9b82329508318edbe421194019c6dc8a6f91626f802edc02f43159b
+src/i2c/i2chid/test/ownertest.c src/tests/host/tp/ownertest.c 0c09d5faa74bf403e605b650b74be19b4c520365c303fa976a0852dad61bfbc0
+src/i2c/i2chidnt/test/ctrlcrs.inc src/tests/host/tp/ctrlcrs.inc 117bde9f6035abbb53137f32b685370ae487fea905cdf40318e0ad1078f6b08e
+src/i2c/i2chid/test/resolvetest.c src/tests/host/tp/resolvetest.c d9d3e7e0986a9d64080ec0bcdd83b9e080b1c96d126b74f253e58ae7fb627261
 src/i2c/i2chid/i2cif.h src/core/i2cif.h 2c2ce3dd9694f6152cdd6b64f3fb421c646522e2f01b77440c1156744a3d11b9
 src/i2c/i2chid/i2cif.c src/core/i2cif.c b8d3d3504b7f14ce7907be95263f093f52ac733056d59ba10ed0d449fdf56d03
 src/i2c/i2chid/test/i2cif_stub.h src/tests/host/tp/i2cif_stub.h 354a5e75d43b051c6320ab4f97ff12cc6898f55e75f5da659e416f62210c1705

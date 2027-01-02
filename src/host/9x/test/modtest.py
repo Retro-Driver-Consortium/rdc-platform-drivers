@@ -834,6 +834,8 @@ def main():
             flags += ["-dI2CIF_TEST_AML"]
         if client_free:
             flags += ["-DPLAT_NO_INTREE_I2C"]
+            if t == "resolvetest":
+                flags += ["-DI2C_BOOT_WINDOW"]
         if client_free or t == "i2cif_aml":
             flags += ["-fe=" + str(exe)]
         r = subprocess.run([str(WCL386), "-bt=nt", *flags, *sources], cwd=str(RUN), env=env)

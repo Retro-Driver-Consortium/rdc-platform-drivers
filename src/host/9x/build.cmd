@@ -129,7 +129,7 @@ wcc386 %VCF9X% -fo="%OUTV%\i2c_result9x.obj" "%I2C_RESULT%\i2c_result.c" || goto
 for %%F in (corent hostopt) do (
   wcc386 %VCF9X% -fo="%OUTV%\%%F9x.obj" "%CORE%\%%F.c" || goto fail
 )
-for %%F in (platvxd pnp pnpin) do (
+for %%F in (platvxd pnp pnpin pnpboot) do (
   wcc386 %VCF9X% -fo="%OUTV%\%%F9x.obj" "%VXD%\%%F.c" || goto fail
 )
 if defined PROBE_DEFINE (
@@ -184,7 +184,7 @@ call :runtime_library vxd9x.lnk || (popd & goto fail)
 >> vxd9x.lnk echo segment _LDATA preload nondiscardable
 >> vxd9x.lnk echo export WINCORE_DDB.1
 >> vxd9x.lnk echo file vxd\vxdent9x.obj
-for %%F in (winlib pci acpi acpigpio i2c i2cif dwi2c gpio i2c_result corent hostopt platvxd pnp pnpin) do (
+for %%F in (winlib pci acpi acpigpio i2c i2cif dwi2c gpio i2c_result corent hostopt platvxd pnp pnpin pnpboot) do (
   >> vxd9x.lnk echo file vxd\%%F9x.obj
 )
 if defined PROBE_DEFINE >> vxd9x.lnk echo file vxd\devnode_probe9x.obj

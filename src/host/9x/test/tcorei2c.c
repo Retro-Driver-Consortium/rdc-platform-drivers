@@ -22,6 +22,10 @@ static void fixture_mod_poll(void);
 #define core_init vxd_core_init
 #define core_pnp_start vxd_core_pnp_start
 #define core_pnp_stop vxd_core_pnp_stop
+#define core_pnp_firmware_again vxd_core_pnp_firmware_again
+#define core_pnp_firmware_stop vxd_core_pnp_firmware_stop
+#define core_pnp_firmware_wake vxd_core_pnp_firmware_wake
+#define core_pnp_firmware_late vxd_core_pnp_firmware_late
 #define core_pnp_suspend vxd_core_pnp_suspend
 #define core_poll vxd_core_poll
 #define core_irq vxd_core_irq
@@ -59,6 +63,10 @@ static void fixture_mod_poll(void);
 #undef core_poll
 #undef core_pnp_suspend
 #undef core_pnp_stop
+#undef core_pnp_firmware_again
+#undef core_pnp_firmware_stop
+#undef core_pnp_firmware_wake
+#undef core_pnp_firmware_late
 #undef core_pnp_start
 #undef core_init
 #undef core_flags
@@ -90,6 +98,19 @@ int i2c_pci_class(const struct pcidev *p)
 }
 void i2c_start(struct pcidev *p, int n) { (void)p; legacy_calls++; legacy_count = n; }
 int i2c_suspend_owner(u32 owner) { return i2c_stop_owner(owner, 0); }
+static int n_firmware_stops, n_firmware_suspends;
+int i2c_stop_firmware(void) { n_firmware_stops++; return 1; }
+static int wake_lost = 1, n_missing, answers_at, n_asked;
+int i2c_firmware_intact(void) { return !wake_lost; }
+int i2c_firmware_missing(int again)
+{
+    if (again && n_missing && ++n_asked == answers_at) {
+        n_missing--;
+        return n_missing + 1;
+    }
+    return n_missing;
+}
+int i2c_suspend_firmware(void) { n_firmware_suspends++; return 1; }
 int i2c_start_owner(struct pcidev *p, int n, u32 owner)
 {
     if (route_boot) return real_start_owner(p, n, owner);
@@ -219,6 +240,9 @@ u8 i2c_cached_identity(int i) { (void)i; return ACPI_IDENT_NONE; }
 /* Use the real HID lifecycle alongside the synthetic core-routing cases. */
 #define i2c_start real_start
 #define i2c_start_owner real_start_owner
+#define i2c_suspend_firmware real_suspend_firmware
+#define i2c_firmware_missing real_firmware_missing
+#define i2c_stop_firmware real_stop_firmware
 #define i2c_stop_owner real_stop_owner
 #define i2c_suspend_owner real_suspend_owner
 #define i2c_suspend real_suspend
@@ -241,6 +265,7 @@ int real_address_attached(struct i2cbus *bus, u8 address);
 void i2c_bus_mode(u32 owner) { (void)owner; }
 u32 i2c_bus_owner(struct i2cbus *bus) { (void)bus; return 0xA8; }
 struct i2cbus *i2c_bus_get(const char *path) { (void)path; return NULL; }
+void i2c_firmware_fresh(void) { }
 struct i2cbus *i2c_bus_pci(struct pcidev *pci)
 {
     (void)pci;
@@ -873,7 +898,106 @@ int main(void)
     vxd_core_poll();
     check(guarded_poll == 3 && !unguarded_poll && i2c_busy,
           "a busy I2C owner keeps its guard across a poll");
-    i2c_busy = guard_poll = 0;
+    vxd_core_pnp_firmware_again();
+    vxd_core_poll();
+    check(!n_firmware_stops && owner_calls == 7, "a firmware route that may be open now waits for the owner too");
+    i2c_busy = 0;
+    vxd_core_poll();
+    check(n_firmware_stops == 1 && owner_calls == 8 && last_owner == I2C_OWN_NONE, "the next poll starts the owner anew");
+    vxd_core_poll();
+    check(n_firmware_stops == 1 && owner_calls == 8, "and once only");
+    vxd_core_pnp_firmware_stop();
+    check(n_firmware_stops == 2 && owner_calls == 8, "a stop by Windows closes the firmware's controllers at once");
+    vxd_core_poll();
+    check(n_firmware_stops == 3 && owner_calls == 9, "and the next poll opens those that are left");
+    vxd_core_pnp_firmware_wake(0);
+    check(!n_firmware_suspends, "a wake waits for the poll");
+    vxd_core_poll();
+    vxd_core_poll();
+    check(n_firmware_suspends == 1 && n_firmware_stops == 3 && owner_calls == 10, "which sets the controllers up again, once");
+    wake_lost = 0;
+    vxd_core_pnp_firmware_wake(0);
+    vxd_core_poll();
+    check(n_firmware_suspends == 1 && owner_calls == 10, "a wake that lost nothing leaves them open");
+    vxd_core_pnp_firmware_wake(1);
+    vxd_core_poll();
+    check(n_firmware_suspends == 2 && owner_calls == 11, "but not where the checks are made again");
+    now += 20000;
+    vxd_core_poll();
+    vxd_core_poll();
+    check(owner_calls == 11, "no tries where none is missing");
+    {
+        static const u32 pause[] = { 500, 1000, 2000, 4000, 8000 };
+        int k, n;
+        for (n = 0; n < 2; n++) {
+            n_missing = 1;
+            owner_calls = n_asked = 0;
+            if (n) vxd_core_pnp_firmware_late();
+            else {
+                vxd_core_pnp_firmware_wake(1);
+                vxd_core_poll();
+                owner_calls = 0;
+            }
+            vxd_core_poll();
+            for (k = 0; k < 5; k++) {
+                now += pause[k] - 1;
+                vxd_core_poll();
+                check(owner_calls == k, "a missing one is not tried before its time");
+                now++;
+                vxd_core_poll();
+                check(owner_calls == k + 1, "but then");
+            }
+            now += 60000;
+            vxd_core_poll();
+            vxd_core_poll();
+            check(owner_calls == 5, "five times at most");
+        }
+        n = n_firmware_stops;
+        vxd_core_pnp_firmware_late();
+        vxd_core_poll();
+        owner_calls = n_asked = 0;
+        answers_at = 2;
+        now += 500;
+        vxd_core_poll();
+        check(owner_calls == 1 && n_firmware_stops == n, "still missing");
+        now += 1000;
+        vxd_core_poll();
+        vxd_core_poll();
+        check(owner_calls == 3 && n_firmware_stops == n + 1, "it came late: the owner is started anew, for its clients");
+        now += 60000;
+        vxd_core_poll();
+        vxd_core_poll();
+        check(owner_calls == 3 && n_firmware_stops == n + 1, "and that is all");
+        /* one that was refused opens by a start of Windows: one restart */
+        n_missing = 1;
+        vxd_core_pnp_firmware_again();
+        vxd_core_poll();
+        n_missing = 0;
+        n = n_firmware_stops;
+        owner_calls = 0;
+        vxd_core_pnp_firmware_again();
+        vxd_core_poll();
+        vxd_core_poll();
+        check(owner_calls == 1 && n_firmware_stops == n + 1, "a start by Windows restarts the owner once");
+        /* a wake while the poll is suspended */
+        n = n_firmware_suspends;
+        owner_calls = 0;
+        vxd_core_pnp_firmware_wake(1);
+        vxd_core_resume();
+        check(owner_calls == 1 && n_firmware_suspends == n, "the resume of the poll starts them, wake or not");
+        vxd_core_poll();
+        check(owner_calls == 1 && n_firmware_suspends == n, "and only once");
+        n_missing = 1;
+        answers_at = 0;
+        vxd_core_pnp_firmware_wake(1);
+        vxd_core_resume();
+        now += 500;
+        vxd_core_poll();
+        check(owner_calls == 3, "one that is missing after it is tried again");
+        n_missing = 0;
+    }
+    owner_calls = 7;
+    guard_poll = 0;
     plat_mode = PM_DOS;
     p.flags = 0;
     core_init(&p);

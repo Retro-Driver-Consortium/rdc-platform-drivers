@@ -221,6 +221,7 @@ void *OsMapMmio(UCHAR bus, ULONG phys, ULONG len)
     return g_dw;
 }
 void OsUnmapMmio(void *va, ULONG len) { (void)va; (void)len; }
+ULONG UsbPciHoleBottom(void) { return 0x80000000UL; }
 ULONG UsbPciRelocateBar(UCHAR b, UCHAR d, UCHAR f, ULONG o)
 {
     (void)b; (void)d; (void)f; (void)o;
@@ -237,12 +238,25 @@ int UsbFormat(char *Buf, int Size, const char *Fmt, ...)
 }
 void UsbLog(ULONG level, const char *format, ...) { (void)level; (void)format; }
 
+#ifdef PLAT_THC
+int ThcTestAcpi(void);
+const char *ThcTestPath(void);
+int AcpiInit(void) { return ThcTestAcpi(); }
+#else
 int AcpiInit(void) { return 0; }
+#endif
 const ACPI_TABLE *AcpiTable(int i) { (void)i; return NULL; }
 int AmlInit(void) { return 0; }
 const char *AmlDevicePath(const UCHAR *b) { (void)b; return ""; }
 const char *AmlPciDevicePath(UCHAR b, UCHAR d, UCHAR f)
-{ (void)b; (void)d; (void)f; return ""; }
+{
+    (void)b; (void)d; (void)f;
+#ifdef PLAT_THC
+    return ThcTestPath();
+#else
+    return "";
+#endif
+}
 const char *AmlResourcePath(const char *s, const char *n) { (void)s; return n; }
 void AmlShutdown(void) { }
 void GpioCloseAll(void) { }

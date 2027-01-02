@@ -25,6 +25,11 @@ BOOLEAN I2cControllerInfo(int Index, UCHAR *Kind, char *Name, int NameSize,
 void I2cControllerSetAcpiPresent(BOOLEAN Present);
 int I2cControllerAssign(ULONGLONG RawBase, UCHAR *Registers, ULONG Length,
                         ULONG PciKey, USHORT Device, UCHAR Kind, ULONG Clock);
+#ifdef PLAT_THC
+int I2cControllerAssignThc(ULONGLONG RawBase, UCHAR *Registers, ULONG Length,
+                           ULONG PciKey, USHORT Device, void *Pdo);
+void I2cControllerGone(int Controller);     /* surprise removal, without a lock */
+#endif
 BOOLEAN I2cControllerChild(int Controller, int Candidate, UCHAR *Address);
 #ifdef PLAT_NT_ACPI_IDENTITY
 #include "i2c/9x/acpi_ident.h"

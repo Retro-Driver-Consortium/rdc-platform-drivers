@@ -59,6 +59,13 @@ void pnp_set_desc(u32 dn, const char *desc);             /* DeviceDesc of the ha
 /* package hooks */
 int pkg_devnode_kind(const char *id);   /* PK_* for a devnode this package serves, 0 not ours */
 int pkg_enumerates(void);               /* the PCI devnodes are enumerators of children */
+int pkg_boot_wanted(void);              /* pnpboot.c: a static load finds a controller for it */
+void pkg_boot_started(u32 dn, const char *id);          /* CONFIG_START of an ACPI controller */
+#define PLAT_IOCTL_NAMED 0x222040UL     /* DeviceIoControl of a setup program: pkg_boot_named() */
+int pkg_boot_named(void);               /* does the firmware name one? */
+int vxd_boot_load(void);                /* platvxd.c: loaded at the start of Windows */
+void pkg_boot_stopped(u32 dn);
+int pkg_boot_holds(u32 dn);             /* Windows started it and has not stopped it */
 void pkg_sync(void);                    /* call pnp_child() for every child that exists now */
 const char *pkg_desc(u32 bdf);          /* Device Manager name of a controller, NULL: the INF's */
 

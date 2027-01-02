@@ -85,6 +85,12 @@ wcl386 -bt=nt -q -wx -we -I"%CORE%" -I"%COMMON%" -I"%ROOT%\include" "%SRC%tdiv64
 popd
 "%OUT%\tdiv64.exe" || goto fail
 
+rem ---- the PCI address port is left as it was ----
+pushd "%OUT%"
+wcl386 -bt=nt -q -wx -we -DPLAT_DOS_HOST_TEST -I"%CORE%" -I"%COMMON%" -I"%ROOT%\include" "%SRC%tpciport.c" || (popd & goto fail)
+popd
+"%OUT%\tpciport.exe" || goto fail
+
 rem ---- client-free DOS entry points and resident contracts ----
 if not exist "%OUT%\doscf" mkdir "%OUT%\doscf" || goto fail
 pushd "%OUT%\doscf" || goto fail
@@ -138,6 +144,12 @@ popd
 pushd "%OUT%"
 "%OUT%\tvxdlife.exe" "%SRC%fixtures\98se-hd-r7-enum.reg" "%SRC%fixtures\98se-hd-r7-class-mouse.reg" || (popd & goto fail)
 popd
+
+rem ---- a static load: is there an I2C controller for it ----
+pushd "%OUT%"
+wcl386 -bt=nt -q -wx -we -DWIN9X -DPLAT_NO_INTREE_I2C -I"%CORE%" -I"%VXD%" -I"%INC%" -I"%COMMON%" -I"%ROOT%\include" -I"%I2C%" -I"%I2C_RESULT%" "%SRC%tpnpboot.c" || (popd & goto fail)
+popd
+"%OUT%\tpnpboot.exe" || goto fail
 
 rem ---- Windows 3.x bus services, owner lifecycle and poll recovery ----
 pushd "%VXD%"

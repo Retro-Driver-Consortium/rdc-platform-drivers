@@ -20,6 +20,8 @@ https://github.com/ages2001 (WINUSB, and USBNT for its older NT line).
 |---|---|---|
 | `src/common/acpiident/acpi_aml_arg.inc`, `src/common/acpiident/acpi_aml_const.inc`, `src/common/acpiident/acpi_ident.inc`, `src/common/acpiident/acpi_name_id.inc`, `src/common/acpiident/acpi_pkglen.inc`, `src/common/acpiident/acpi_pnp0c50.inc`, `src/common/acpiident/acpi_single_return.inc` | WINUSB 1.4 code extracted from `src/common/winusb9x/acpi.c` and adapted here | GPL-2.0-only |
 | `src/i2c/i2chid/gpiotab.h`, `src/i2c/i2chidnt/gpiotab.h` | Data generated (by `mkgpio.py` or WINUSB's `gengpio.py`) from Linux `drivers/pinctrl/intel` (and `pinctrl-baytrail.c`, `pinctrl-cherryview.c`, `pinctrl-amd.c`), as each file says | GPL-2.0 (Linux) |
+| `src/i2c/i2chidnt/dwi2cids.h` | The ACPI ids and clocks of the Sunrise Point and Apollo Lake I2C controllers, after Linux's `intel-lpss-acpi` driver | GPL-2.0 (Linux) |
+| `src/i2c/i2chidnt/thc.c`, `src/i2c/i2chidnt/test/tthc.c`, the `THC_PCI` ids in `src/i2c/i2chidnt/dwi2cids.h` | Ids, register sequences, opcodes, the PRD entry and the pointer rule of the Touch Host Controller, after Linux's `intel-thc-hid` driver (Copyright (c) 2024 Intel Corporation); written anew | GPL-2.0 (Linux) |
 | `src/i2c/i2chidnt/lpssids.h` | Intel LPSS I2C PCI ids and clocks generated from Linux's `intel-lpss-pci` driver | GPL-2.0 (Linux) |
 | `src/smbus/smbtp/smbtp.c` | Protocols and PCI ids as Linux's `rmi_smbus.c`, `elan_i2c_smbus.c`, `i2c-i801.c` and `i2c-piix4.c` have them, as the files say | GPL-2.0 (Linux, for what follows it) |
 | `src/smbus/smbtpnt/smbpci.h` | PCI IDs retained from the former NT i801 and FCH probe tables for the NT claim layer | GPL-2.0 |

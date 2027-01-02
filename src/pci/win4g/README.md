@@ -41,10 +41,9 @@ src\pci\win4g\build.cmd
 The image is written to `out\pci\win4g\WIN4G.VXD`. Without `WATCOM` and
 `NASM` set, `build.cmd` looks in `tools\watcom` and `tools\nasm`.
 
-Built here with Open Watcom 2 and NASM, the image is byte for byte WINUSB
-1.4's `bin/WIN9X/WIN4G.VXD` (SHA-256
-`8d4fb26325fac03ccbb4269713a2f207b42982c25581796f4ea56d9e5f44adfb`). That
-image is in `free/pci/win4g/w95-me/`.
+The image in `free/pci/win4g/w95-me/` is WINUSB 1.4's built file, its
+`bin/WIN9X/WIN4G.VXD`, not built from this source
+([issue 10](../../../docs/issues/10-win4g-image-older-than-its-source.md)).
 
 ## Installing
 

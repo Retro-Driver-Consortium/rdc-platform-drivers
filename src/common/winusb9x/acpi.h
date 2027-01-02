@@ -25,6 +25,7 @@ struct acpi_dev {
     u32 adr;                        /* _ADR */
 };
 int acpi_find_devices(const char *const *hids, struct acpi_dev *out, int max);
+int acpi_names(const char *const *ids);     /* one of them stands in a table */
 
 int acpi_scan_aml(const u8 *aml, u32 len, struct acpi_i2c *out, int n, int max);
 int acpi_i2c_devices(struct acpi_i2c *out, int max, u16 *fmcn, u16 *sscn);
@@ -63,4 +64,12 @@ int acpi_hid_i2c_discover(struct acpi_hidi2c *out, int max, u32 (*rates)[4]);
 
 /* Strict namespace lookup for I2C ownership. No SystemMemory fields are read. */
 int acpi_i2c_path(const char *path, char *hid, u32 *adr, int *bus0, u32 *base, u32 *len);
+/* A controller whose table bytes hold the address 0: the address and length that
+   _CRS stores at run time (record 0011), 0 when found. SystemMemory fields are
+   read, when 'listed' accepts the id. hid is filled from _CID when _HID is a method. power: the address of the
+   field whose state bits _PS0 clears, 0 without one. -2: the id is not listed. */
+/* an absolute path with every segment padded to four characters, without the root */
+int acpi_canonical_path(const char *path, char canonical[64], char **parent);
+void acpi_region_sums(int on);          /* read a region's base that is a sum, for this lookup only */
+int acpi_i2c_runtime(const char *path, char *hid, int (*listed)(const char *), u32 *base, u32 *len, u32 *power);
 #endif

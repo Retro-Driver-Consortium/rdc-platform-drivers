@@ -54,7 +54,8 @@ static const char *TestDevicePath(const UCHAR *Body)
 /* ------------------------------------------------------------------ */
 /* fake DesignWare registers with a switchable answering device         */
 /* ------------------------------------------------------------------ */
-static ULONG g_dw[256];
+static int g_foreign;
+static ULONG g_dw[0x400];             /* with the private registers at 0x800 */
 static BOOLEAN g_last_gpio;
 static int g_accesses, g_methods, g_gpio, g_answers, g_excluded_methods, g_inactive_probes;
 static ULONG g_maps[8];
@@ -97,7 +98,7 @@ ULONG DwRd32(const volatile ULONG *a)
     ULONG off = (ULONG)((const UCHAR *)a - (const UCHAR *)g_dw);
     g_accesses++;
     switch (off) {
-    case DW_COMP_TYPE:    return DW_TYPE_VALUE;
+    case DW_COMP_TYPE:    return g_foreign ? 0x12345678UL : DW_TYPE_VALUE;
     case DW_COMP_PARAM1:  return 0x0F0F00UL;
     case DW_COMP_VERSION: return 0;
     case DW_SS_HCNT: case DW_SS_LCNT: case DW_FS_HCNT: case DW_FS_LCNT:
@@ -226,6 +227,8 @@ ULONG UsbPciRelocateBar(UCHAR b, UCHAR d, UCHAR f, ULONG o)
     (void)b; (void)d; (void)f; (void)o;
     return 0;
 }
+static ULONG g_hole = 0x80000000UL;
+ULONG UsbPciHoleBottom(void) { return g_hole; }
 int UsbFormat(char *Buf, int Size, const char *Fmt, ...)
 {
     va_list ap;
@@ -597,6 +600,135 @@ static BOOLEAN UnrestrictedCrs(const char *path, AML_CRS *crs)
     if (result == AML_OK) AmlParseCrs(&out, crs);
     AmlFree(&out);
     return (BOOLEAN)(result == AML_OK);
+}
+
+#include "ctrlcrs.inc"
+static void Nvs(ULONG enabled, ULONG base, ULONG second)
+{
+    memset(g_gnvs, 0, sizeof(g_gnvs));
+    memcpy(g_gnvs, &enabled, 4);
+    memcpy(g_gnvs + 4, &base, 4);
+    memcpy(g_gnvs + 8, &second, 4);
+}
+
+/* One start with a table: the controllers found, which are freed by the next. */
+static int StartWith(UCHAR *table, ULONG size)
+{
+    AmlShutdown();
+    while (NCtrl) OsFree(Ctrls[--NCtrl]);
+    NCand = 0;
+    OwnedRead = 0;
+    g_table.Va = table;
+    g_table.Len = size;
+    g_table.Sig = ACPI_SIG('S', 'S', 'D', 'T');
+    memset(g_dw, 0, sizeof(g_dw));
+    memset(&AcpiRanges, 0, sizeof(AcpiRanges));      /* as I2cControllerInit */
+    NForbid = 0;
+    g_nmaps = g_pci_writes = 0;
+    AcpiScan();
+    EvaluatedControllers();
+    return NCtrl;
+}
+
+/* Controllers whose address the firmware keeps in NVS. */
+static void TestEvaluatedControllers(void)
+{
+    ACPI_TABLE saved = g_table, routes = g_routes;
+    UCHAR literal[sizeof(CrsSunrise)];
+    static const ULONG wrong[] = {0, 0x0FFFF000UL, 0x91000800UL, 0xFFFFFFFFUL};
+    ULONG i;
+    int owned;
+
+    g_routes.Va = NULL;
+    for (owned = 0; owned < 2; owned++) {
+        g_count = owned ? 1 : 0xFFFFFFFFUL;
+        g_owned[0] = 0x91000000UL;
+        Nvs(1, 0x91000000UL, 0x91001000UL);
+        chk(StartWith(CrsBayTrail, sizeof(CrsBayTrail)) == 1 && Ctrls[0]->Phys == 0x91000000UL &&
+            Ctrls[0]->Kind == 1 && Ctrls[0]->ClkMhz == 133 && g_dw[0x804 / 4] == 3 &&
+            !strcmp(Ctrls[0]->AcpiName, "I2C1"), "evaluated _CRS: a Bay Trail controller is found");
+        chk(NCand == 1 && Cands[0].Addr == 0x2C && CandidateController(Ctrls[0], Cands[0].Ctrl, Cands[0].CtrlPath),
+            "evaluated _CRS: its HID device belongs to it");
+        chk(StartWith(CrsHaswell, sizeof(CrsHaswell)) == 1 && Ctrls[0]->Phys == 0x91000000UL &&
+            Ctrls[0]->Kind == 2 && g_dw[0x804 / 4] == 3 && NCand == 1,
+            "evaluated _CRS: a Haswell controller named by _CID is found, its length from _CRS");
+        chk(StartWith(CrsSunrise, sizeof(CrsSunrise)) == 1 && Ctrls[0]->Kind == 3 && g_dw[0x204 / 4] == 7 &&
+            g_dw[0x804 / 4] == 0 && NCand == 1, "evaluated _CRS: a Sunrise Point controller is found");
+        chk(g_nmaps == 1 && g_maps[0] == 0x91000000UL && g_pci_writes == 0,
+            "evaluated _CRS: only the controller's own page is mapped");
+        chk(StartWith(CrsPorts, sizeof(CrsPorts)) == 0 && g_nmaps == 0,
+            "evaluated _CRS: a method that asks a port finds no controller");
+        chk(StartWith(CrsEndless, sizeof(CrsEndless)) == 0 && g_nmaps == 0,
+            "evaluated _CRS: a method without an end finds no controller");
+        for (i = 0; i < sizeof(wrong) / sizeof(wrong[0]); i++) {
+            Nvs(1, wrong[i], 0);
+            g_owned[0] = wrong[i];
+            chk(StartWith(CrsBayTrail, sizeof(CrsBayTrail)) == 0 && g_nmaps == 0,
+                "evaluated _CRS: an address that cannot be one is not mapped");
+        }
+        g_owned[0] = 0x91000000UL;
+        Nvs(1, 0x91000000UL, 0);
+        g_hole = 0xA0000000UL;
+        chk(StartWith(CrsBayTrail, sizeof(CrsBayTrail)) == 0 && g_nmaps == 0,
+            "evaluated _CRS: an address in memory is not mapped");
+        g_hole = 0x80000000UL;
+        g_foreign = 1;
+        chk(StartWith(CrsSunrise, sizeof(CrsSunrise)) == 0 && g_nmaps == 1 && g_dw[0x204 / 4] == 0,
+            "evaluated _CRS: a page that is no controller is not written to");
+        g_foreign = 0;
+        RememberRange(&PciRanges, 0x91000000UL, 0x1000, 0xA8, NULL);
+        chk(StartWith(CrsBayTrail, sizeof(CrsBayTrail)) == 0 && g_nmaps == 0,
+            "evaluated _CRS: the BAR of a PCI controller is not taken");
+        I2cPciInventoryBegin();
+        Nvs(0, 0x91000000UL, 0);
+        chk(StartWith(CrsBayTrail, sizeof(CrsBayTrail)) == 0 && g_nmaps == 0,
+            "evaluated _CRS: a controller that is switched off is left alone");
+        /* an address in the bytes wins, and the firmware's memory is not asked */
+        memcpy(literal, CrsSunrise, sizeof(literal));
+        for (i = 36; literal[i] != 0x86 || literal[i + 1] != 9 || literal[i + 2]; i++) {}
+        literal[i + 6] = 0; literal[i + 7] = 0x92;
+        g_owned[0] = 0x92000000UL;
+        Nvs(1, 0x91000000UL, 0);
+        chk(StartWith(literal, sizeof(literal)) == 1 && Ctrls[0]->Phys == 0x92000000UL && g_nmaps == 1,
+            "literal _CRS: the address in the bytes is used as before");
+    }
+    {
+        /* a window of 8 KB with an address in it that is taken or not ours to touch */
+        static UCHAR window[] = {0x86, 9, 0, 1, 0, 0, 0, 0x91, 0, 0x20, 0, 0, 0x79, 0};
+        AML_VAL value;
+        ULONG base = 0, length = 0;
+
+        memset(&value, 0, sizeof(value));
+        value.Kind = AMLV_BUF;
+        value.Buf = window;
+        value.Len = sizeof(window);
+        memset(&AcpiRanges, 0, sizeof(AcpiRanges));
+        chk(EvaluatedWindow(&value, &base, &length) && base == 0x91000000UL && length == 0x2000,
+            "evaluated window: 8 KB are taken");
+        NForbid = 1;
+        Forbid[0] = 0x91001000UL;
+        chk(!EvaluatedWindow(&value, &base, &length), "evaluated window: a shared controller in its second page");
+        memcpy(window + 4, "\x00\xE0\xFF\xFF", 4);     /* ends at 4 GB */
+        Forbid[0] = 0xFFFFF000UL;
+        chk(!EvaluatedWindow(&value, &base, &length), "evaluated window: the same where it ends at 4 GB");
+        NForbid = 0;
+        chk(EvaluatedWindow(&value, &base, &length) && base == 0xFFFFE000UL, "evaluated window: it may end there");
+    }
+    g_count = 1;
+    g_owned[0] = 0x92000000UL;
+    Nvs(1, 0x91000000UL, 0);
+    chk(StartWith(CrsSunrise, sizeof(CrsSunrise)) == 0 && g_nmaps == 0,
+        "evaluated _CRS: a controller that is not owned is not mapped");
+    AmlShutdown();
+    while (NCtrl) OsFree(Ctrls[--NCtrl]);
+    NCand = 0;
+    memset(g_gnvs, 0, sizeof(g_gnvs));
+    memset(g_dw, 0, sizeof(g_dw));
+    g_count = 0xFFFFFFFFUL;
+    memset(g_owned, 0, sizeof(g_owned));
+    OwnedRead = 0;
+    g_table = saved;
+    g_routes = routes;
 }
 
 static void TestResourceSources(void)
@@ -1569,6 +1701,34 @@ int main(int argc, char **argv)
     g_count = 1;
     OwnedRead = 0;
     {
+        /* The same controller under a Sunrise Point id: the two ids have the
+           same length, so the table keeps its shape. */
+        static const char amd[] = "AMD0010", spt[] = "INT3447";
+        DW_CTRL *owned = Ctrls[0];
+        ULONG at, hits = 0;
+
+        for (at = 36; at + sizeof(amd) <= sizeof(g_aml); at++)
+            if (!memcmp(g_aml + at, amd, sizeof(amd))) {
+                memcpy(g_aml + at, spt, sizeof(spt));
+                hits++;
+            }
+        NCtrl = NCand = 0;
+        g_dw[0x204 / 4] = 0;
+        AcpiScan();
+        chk(hits == 2 && NCtrl == 1 && Ctrls[0]->Phys == 0xFEDC3000UL && g_dw[0x204 / 4] == 7 &&
+            Ctrls[0]->Kind == 3 && Ctrls[0]->Priv == 0x200 && Ctrls[0]->Rst == 7 &&
+            Ctrls[0]->ClkMhz == 120, "ACPI scan: a Sunrise Point controller is taken out of its reset at 0x204");
+        g_dw[0x204 / 4] = 0;            /* lost in the sleep of the system */
+        if (NCtrl == 1) DwReset(Ctrls[0]);
+        chk(g_dw[0x204 / 4] == 7, "wake: its reset at 0x204 is ended again");
+        while (NCtrl) OsFree(Ctrls[--NCtrl]);
+        for (at = 36; at + sizeof(spt) <= sizeof(g_aml); at++)
+            if (!memcmp(g_aml + at, spt, sizeof(spt))) memcpy(g_aml + at, amd, sizeof(amd));
+        NCand = 0;
+        Ctrls[0] = owned;
+        NCtrl = 1;
+    }
+    {
         char oversized[AML_PATH + 1];
         DW_CTRL *owned = Ctrls[0];
         memset(oversized, 'A', sizeof(oversized) - 1);
@@ -1685,6 +1845,7 @@ int main(int argc, char **argv)
     }
 
     TestResourceSources();
+    TestEvaluatedControllers();
     printf("RESULT ti2cown %s (%d checks)\n", fails ? "FAIL" : "PASS", checks);
     return fails ? 1 : 0;
 }

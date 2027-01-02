@@ -94,15 +94,18 @@ int acpi_hid_i2c_owner(struct acpi_hidi2c *out, int max)
     return 1 + uncertain;
 #endif
 }
+static int no_route;
 void i2c_resolve(const char *path, u32 *owner)
 {
-    *owner = !strcmp(path, "\\_SB.AMDC") ? I2C_OWN_NONE :
+    *owner = !strcmp(path, "\\_SB.AMDC") ? (no_route ? I2C_OWN_UNKNOWN : I2C_OWN_NONE) :
              !strcmp(path, "\\_SB.PCI0.I2C0") ? (missing_bar ? I2C_OWN_UNKNOWN : 0xA8) :
              !strcmp(path, "\\_SB.PCI0.I2C1") ? 0xA9 :
              !strcmp(path, "\\_SB.PCI0.I2C2") ? 0xAA : I2C_OWN_UNKNOWN;
 }
 void i2c_bus_mode(u32 owner) { (void)owner; }
 u32 i2c_bus_owner(struct i2cbus *b) { return b->owner; }
+static int no_answer, n_fresh;
+void i2c_firmware_fresh(void) { n_fresh++; }
 struct i2cbus *i2c_bus_get(const char *path)
 {
     if (legacy_firmware && (!strcmp(path, "\\_SB.FWI0") || !strcmp(path, "\\_SB.FWI1"))) {
@@ -116,6 +119,7 @@ struct i2cbus *i2c_bus_get(const char *path)
         return bus;
     }
     if (firmware_only && !strcmp(path, "\\_SB.AMDC")) {
+        if (no_answer) return NULL;
         model[1].live = 1;
         model[1].owner = I2C_OWN_NONE;
         return &model[1];
@@ -732,6 +736,36 @@ int main(void)
     i2c_busy = 1;             /* the serialized poll retries firmware-managed setup */
     CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 1 && astarted[0] && i2c_busy,
           "firmware retry attaches and preserves the caller's poll guard");
+    i2c_busy = 0;
+    CHECK(i2c_stop_owner(I2C_OWN_NONE, 1) == 1 && ndev == 1, "the stop of a PCI function leaves it alone");
+    CHECK(i2c_stop_firmware() && !ndev && !model[1].live && !astarted[0] && !i2c_busy, "a stop of the firmware's closes it");
+    CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 1 && ndev == 1 && model[1].live, "the next start opens it");
+    CHECK(i2c_suspend_firmware() && !ndev && !model[1].live && i2c_start_owner(p, 0, I2C_OWN_NONE) == 1 && ndev == 1,
+          "a wake closes and opens it");
+    CHECK(!i2c_firmware_missing(1) && !n_fresh && astarted[0], "none is missing");
+    no_answer = 1;
+    i2c_suspend_firmware();
+    CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 0 && !ndev && i2c_firmware_missing(0) == 1 && !n_fresh,
+          "one that does not answer after the wake is missing");
+    no_answer = 0;
+    CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 0 && !ndev, "it is not tried by itself");
+    CHECK(i2c_firmware_missing(1) == 1 && n_fresh == 1 && i2c_start_owner(p, 0, I2C_OWN_NONE) == 1 && ndev == 1 &&
+          !i2c_firmware_missing(0), "but when it is asked for again");
+    no_route = 1;
+    i2c_suspend_firmware();
+    CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 0 && !ndev && i2c_firmware_missing(0) == 1,
+          "one whose address cannot be told after the wake is missing too");
+    no_route = 0;
+    CHECK(i2c_firmware_missing(1) == 1 && i2c_start_owner(p, 0, I2C_OWN_NONE) == 1 && ndev == 1 &&
+          !i2c_firmware_missing(0), "and is opened when it can");
+    no_route = 1;
+    CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 0 && ndev == 1 && !i2c_firmware_missing(0), "one that is open is not missing");
+    i2c_suspend_firmware();
+    attempted_owner[0] = 0xA8;
+    CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 0 && !missing[0], "nor is one that was never the firmware's");
+    attempted_owner[0] = I2C_OWN_NONE;
+    no_route = 0;
+    CHECK(i2c_start_owner(p, 0, I2C_OWN_NONE) == 1 && ndev == 1, "opened again");
     i2c_busy = 0;
     i2c_shutdown();
     CHECK(!allocations, "shutdown frees all report allocations");

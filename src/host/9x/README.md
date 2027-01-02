@@ -51,6 +51,7 @@ Written new (record 0001, section 3.3):
 | `core/tscdiv.h`, `core/rdcuqdiv.c` | The time stamp counter's 64-bit arithmetic without a compiler helper (`rdcuqdiv.c` is rdc-usb-dos's, `NOTICE.md`): `PLATCORE.BIN` and `PLAT.386` link no library |
 | `build.cmd` | Builds `PLATCORE.BIN`, `PLATDRV.SYS`, `PLAT.386` and `PLAT.VXD` |
 | `test/tdiv64.c` | `core/tscdiv.h` against the compiler's 64-bit arithmetic |
+| `test/tpciport.c` | the PCI accesses of `winusb9x/pci.c` leave port CF8h as they found it |
 | `test/linkcheck.py` | Rejects a library module in the `PLATCORE.BIN` and `PLAT.386` maps, USB symbols and retired input symbols in the applicable maps and checks that VxD CONST and CONST2 end at or before _bss_begin |
 | `test/t_host.c`, `test/test.cmd` | The host unit tests |
 | `test/isrchain.py` | Checks that PLATDRV.SYS hooks only INT 08h, 13h, 28h, 2Fh and 19h |
@@ -102,13 +103,16 @@ in `out/host/9x/`. PLAT.386 carries no input code (bus interface only).
 fixtures exercise both entries through real INI edits and the Windows 1.x and 2.x
 linker.
 
-On Windows 95/98/ME, the AMD0010, AMDI0010 and AMDI0510 ACPI controllers
-are firmware-managed. On a dynamic load their Device Manager nodes can
+On Windows 98/ME installed with ACPI, the AMD0010, AMDI0010 and AMDI0510
+controllers and the Intel controllers of record 0011 are firmware-managed.
+Windows 95, and 98/ME without ACPI, have no Device Manager node for them. On a dynamic load their Device Manager nodes can
 queue core startup. The core starts the controllers only when
 it can verify their independence from PCI controllers. Owner-mode AML
 lookup requires an absolute controller path and a fixed _CRS memory
-descriptor for ACPI-only controllers. It leaves dynamically computed
-ACPI windows unresolved. PCI BAR alignment gives a conservative window
+descriptor for ACPI-only controllers. An Intel controller whose table holds
+the address 0 takes the address that _CRS stores at run time, under the
+checks of [record 0011](../../../docs/design/0011-9x-acpi-mode.md). Other
+computed ACPI windows stay unresolved. PCI BAR alignment gives a conservative window
 bound when the host checks for overlap without programming the BARs.
 The host caches
 eight owner-mode controller mappings and allows four remaps per slot.

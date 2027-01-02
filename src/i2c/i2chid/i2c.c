@@ -40,6 +40,7 @@ static struct acpi_hidi2c adevs[MAXACPI], legacy_devs[MAXACPI];
 static u32 resource_rates[MAXACPI][4];
 static u8 astarted[MAXACPI];
 static u32 attempted_owner[MAXACPI];
+static u8 missing[MAXACPI];              /* the firmware's controller did not open */
 #ifndef PLAT_NO_INTREE_I2C
 static int buttons[MAXHI2C], button_slots[MAXHI2C];
 #endif
@@ -584,8 +585,12 @@ static int start_owner(struct pcidev *pcis, int n, u32 owner, int suspended)
     for (i = 0; i < nacpi; i++) {
         struct acpi_hidi2c *a = &adevs[i];
         struct i2cbus *target;
+        /* after a wake the BARs can come back late: one of the firmware's that was known */
+        if (owner == I2C_OWN_NONE && resolved[i] == I2C_OWN_UNKNOWN && attempted_owner[i] == owner &&
+            !astarted[i]) missing[i] = 1;
         if (resolved[i] != owner || (astarted[i] && attempted_owner[i] == owner)) continue;
         target = bus ? bus : i2c_bus_get(a->resource[0].path);
+        missing[i] = !target;
         if (!target) {
             /* A firmware-managed controller is attempted once per core session. */
             if (pci) goto fail;
@@ -719,17 +724,38 @@ static void cancel_owner_start(u32 owner)
     }
 }
 
-int i2c_stop_owner(u32 owner, int hw)
+static int stop_one(u32 owner, int hw)
 {
     int result, was_busy = i2c_busy;
-    /* Firmware-managed controllers are stopped only by i2c_shutdown. */
-    if (owner > 0xFFFFUL) return 1;
     i2c_busy = 1;
     cancel_owner_start(owner);
     result = was_busy ? i2cif_owner_stop_later(owner, finish_stop) :
                         i2cif_owner_stopping(owner, hw, finish_stop);
     i2c_busy = was_busy;
     return result;
+}
+
+/* One PCI function: firmware-managed controllers have no owner of their own. */
+int i2c_stop_owner(u32 owner, int hw)
+{
+    return owner > 0xFFFFUL || stop_one(owner, hw);
+}
+
+int i2c_stop_firmware(void)
+{
+    return !owner_mode || stop_one(I2C_OWN_NONE, 0);
+}
+
+int i2c_firmware_missing(int again)
+{
+    int i, n = 0;
+    for (i = 0; owner_mode && i < nacpi; i++) {
+        if (!missing[i] || attempted_owner[i] != I2C_OWN_NONE) continue;
+        n++;
+        if (again) astarted[i] = 0;
+    }
+    if (n && again) i2c_firmware_fresh();
+    return n;
 }
 
 int i2c_suspend_owner(u32 owner)
@@ -741,6 +767,11 @@ int i2c_suspend_owner(u32 owner)
                         i2cif_owner_suspended(owner, 0, finish_stop);
     i2c_busy = was_busy;
     return result;
+}
+
+int i2c_suspend_firmware(void)
+{
+    return !owner_mode || i2c_suspend_owner(I2C_OWN_NONE);
 }
 
 /* every 10 ms (8 ms in Windows, each tick in DOS); a few reads while reports come. With the

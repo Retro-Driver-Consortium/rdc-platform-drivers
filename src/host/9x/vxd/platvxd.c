@@ -18,6 +18,7 @@
 u32 plat_mode = PM_VXD;
 
 extern void core_resume(void);
+extern void core_pnp_firmware_wake(int recheck);
 
 extern void __cdecl vmm_page_free(u32 handle);
 extern u32 __cdecl vmm_page_alloc(u32 npages, u32 align, u32 maxphys, u32 flags, u32 *phys, u32 *lin);
@@ -1263,6 +1264,11 @@ static int start_pnp_polling(int allow_file)
     return start_polling(vm, (struct crs *)*(u32 *)(vm + 8), 1, allow_file);
 }
 
+int vxd_boot_load(void)
+{
+    return static_boot;
+}
+
 int vxd_deferred_boot(void)
 {
     return static_boot && deferred_boot;
@@ -1363,6 +1369,18 @@ const struct i2c_bus_if * __cdecl vxd_get_bus_interface(void)
     return bus;
 }
 
+#ifdef WIN9X
+/* DeviceIoControl, with DIOCParams of VWIN32.H: the code is its fourth DWORD. A setup program
+   asks before it installs, when Windows lists no node: does the firmware name a controller
+   that the static load serves? The result is the answer, no buffer is used, and nothing starts. */
+static u32 vxd_win32_call(const u32 *p)
+{
+    if (p[3] == 0 || p[3] == 0xFFFFFFFFUL) return 0;           /* open and close */
+    if (p[3] != PLAT_IOCTL_NAMED) return 50;                   /* ERROR_NOT_SUPPORTED */
+    return pkg_boot_named() ? 0 : 1168;                        /* ERROR_NOT_FOUND */
+}
+#endif
+
 u32 __cdecl vxd_control(u32 msg, u32 vm, u32 edx, u32 esi, u32 *out_esi)
 {
     (void)esi;
@@ -1402,11 +1420,16 @@ u32 __cdecl vxd_control(u32 msg, u32 vm, u32 edx, u32 esi, u32 *out_esi)
            Power_Event resume (VMM.H 1Ah; ESI PWR_SUSPENDRESUME 2 or
            PWR_CRITICALRESUME 3). */
         if ((msg >= 0x07 && msg <= 0x0C) || msg == 0x31 ||
-            (msg == 0x1A && (esi == 2 || esi == 3))) vxd_retry_poll();
+            (msg == 0x1A && (esi == 2 || esi == 3))) {
+            if (msg == 0x1A) core_pnp_firmware_wake(static_boot);
+            vxd_retry_poll();
+        }
     }
 #endif
     switch (msg) {
 #ifdef WIN9X
+    case 0x23:                  /* W32_DeviceIoControl */
+        return bss_pending ? 50 : vxd_win32_call((const u32 *)esi);
     case 0x04:                  /* System_VM_Terminate */
     case 0x32:                  /* Kernel32_Shutdown */
         if (!bss_pending) {
@@ -1433,12 +1456,14 @@ u32 __cdecl vxd_control(u32 msg, u32 vm, u32 edx, u32 esi, u32 *out_esi)
             /* Loaded by SYSTEM.INI before the I/O Supervisor. */
             if (version == 0x400) cache_init_dirs();
             dyn_state = DYN_INIT;
-            if (!static_boot && version > 0x400) {
-                deferred_boot = 1;
-                /* These boot profile services are discarded before Appy. */
-                read_init_dirs();
+            if (!static_boot) {
+                /* These boot profile services are discarded before a later start of the core. */
                 strlcpy(boot_options, vmm_profile_string("PLATDRV", "Options", ""), sizeof(boot_options));
                 boot_options_pending = 1;
+            }
+            if (!static_boot && version > 0x400) {
+                deferred_boot = 1;
+                read_init_dirs();
                 standalone_cb();    /* keep the cache for Appy if allocation fails */
                 winmouse_present = mouse_name_is(vmm_profile_string("boot", "mouse.drv", ""), "winmouse.drv");
                 winmouse_checked = winmouse_present >= 0;
@@ -1449,7 +1474,8 @@ u32 __cdecl vxd_control(u32 msg, u32 vm, u32 edx, u32 esi, u32 *out_esi)
                 pnp_init();
                 if (deferred_boot) pnp_queue_boot_start();
             }
-            if (!deferred_boot) vxd_core_start_pnp();
+            /* else a PCI controller that Windows starts brings the core up */
+            if (!deferred_boot && pkg_boot_named()) vxd_core_start_pnp();
             return 0;
         }
     }

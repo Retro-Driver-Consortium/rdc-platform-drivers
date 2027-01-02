@@ -63,5 +63,6 @@ extern ULONG UsbPollWantMs;
 /* 64-bit BARs above 4 GB moved below (platutil.c, pcireloc.c) */
 ULONG   UsbPciRelocateBar(UCHAR Bus, UCHAR Dev, UCHAR Fn, ULONG Off);
 void    UsbPciRelocateAll(void);
+ULONG   UsbPciHoleBottom(void);            /* where RAM below 4 GB ends, NT 3.1-4.0 */
 
 #endif

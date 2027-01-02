@@ -276,6 +276,11 @@ void UsbPciRelocateAll(void)
     PciRelocateAll();
 }
 
+ULONG UsbPciHoleBottom(void)
+{
+    return PciHoleBottom();
+}
+
 ULONG UsbPciRelocateBar(UCHAR Bus, UCHAR Dev, UCHAR Fn, ULONG Off)
 {
     if (!OsGetConfig("PciReloc", 1)) {

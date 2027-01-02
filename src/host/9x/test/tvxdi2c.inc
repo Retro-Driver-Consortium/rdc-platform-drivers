@@ -61,6 +61,8 @@ void i2c_resolve(const char *path, u32 *owner) { (void)path; *owner = I2C_OWN_UN
 u32 i2c_bus_owner(struct i2cbus *b) { return b->bdf; }
 u32 i2c_bus_id(struct i2cbus *b) { return b->bdf; }
 struct i2cbus *i2c_bus_get(const char *path) { (void)path; return NULL; }
+void i2c_firmware_fresh(void) { }
+int i2c_firmware_intact(void) { return 0; }
 
 struct i2cbus *i2c_bus_pci(struct pcidev *d)
 {
@@ -282,6 +284,8 @@ static void test_target_exit(void)
 #define core_poll real_core_poll
 #define core_pnp_start real_core_pnp_start
 #define core_pnp_stop real_core_pnp_stop
+#define core_pnp_firmware_wake real_core_pnp_firmware_wake
+#define core_pnp_firmware_late real_core_pnp_firmware_late
 #define core_pnp_suspend real_core_pnp_suspend
 #define core_shutdown real_core_shutdown
 #define core_suspend real_core_suspend
@@ -293,6 +297,8 @@ static void test_target_exit(void)
 #undef core_poll
 #undef core_pnp_start
 #undef core_pnp_stop
+#undef core_pnp_firmware_wake
+#undef core_pnp_firmware_late
 #undef core_pnp_suspend
 #undef core_shutdown
 #undef core_suspend

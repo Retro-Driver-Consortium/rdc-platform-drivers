@@ -11,6 +11,9 @@
 #include "acpi.h"
 #include "platclaim.h"
 #include "platver.h"
+#ifdef PLAT_THC
+#include "thc.h"
+#endif
 
 typedef struct _I2C_DEVICE {
     UCHAR *Registers;
@@ -20,6 +23,10 @@ typedef struct _I2C_DEVICE {
     USHORT Device;
     UCHAR Kind;
     ULONG Clock;
+#ifdef PLAT_THC
+    BOOLEAN Thc;
+    volatile BOOLEAN Absent;            /* surprise removal, set before the index is read */
+#endif
     int Controller;
 } I2C_DEVICE;
 
@@ -68,7 +75,12 @@ static BOOLEAN ControllerId(WDM_EXT *X, I2C_DEVICE *Dev)
             return FALSE;
         id = OsPciRead((UCHAR)bus, (UCHAR)(address >> 16), (UCHAR)address, 0, 4);
         cls = OsPciRead((UCHAR)bus, (UCHAR)(address >> 16), (UCHAR)address, 8, 4) >> 8;
+#ifdef PLAT_THC
+        Dev->Thc = ThcMatch(id);
+        if (!Dev->Thc && !I2cPciMatch(id, cls)) return FALSE;
+#else
         if (!I2cPciMatch(id, cls)) return FALSE;
+#endif
         Dev->PciKey = (bus << 8) | ((address >> 16) << 3) | (address & 7);
         Dev->Device = (USHORT)(id >> 16);
         return TRUE;
@@ -176,6 +188,88 @@ static void ControllerWake(WDM_EXT *X)
     if (controller >= 0) I2cControllerDeviceOn(controller);
 }
 
+#ifdef PLAT_THC
+static void ControllerGone(WDM_EXT *X)
+{
+    I2C_DEVICE *dev = ControllerDevice(X);
+
+    dev->Absent = TRUE;
+    KeMemoryBarrier();
+    if (dev->Thc) I2cControllerGone(dev->Controller);
+}
+
+/* One buffer for each function, until Windows ends: see thc.c. */
+static struct {
+    PDEVICE_OBJECT Pdo;
+    PDMA_ADAPTER Adapter;
+    BOOLEAN Kept;
+} ThcHosts[2];
+static PDRIVER_OBJECT ThcDriver;
+
+static int ThcHost(void *Pdo)
+{
+    int i;
+
+    for (i = 0; i < RTL_NUMBER_OF(ThcHosts); i++)
+        if (ThcHosts[i].Pdo == (PDEVICE_OBJECT)Pdo) return i;
+    return -1;
+}
+
+UCHAR *ThcAllocate(void *Pdo, ULONG Bytes, ULONGLONG *Physical)
+{
+    DEVICE_DESCRIPTION desc;
+    PDMA_ADAPTER adapter;
+    PHYSICAL_ADDRESS logical;
+    PVOID memory;
+    ULONG registers = 0;
+    int i = ThcHost(NULL);
+
+    if (i < 0 || ThcHost(Pdo) >= 0) return NULL;
+    RtlZeroMemory(&desc, sizeof(desc));
+    desc.Version = DEVICE_DESCRIPTION_VERSION;
+    desc.Master = TRUE;
+    desc.ScatterGather = TRUE;
+    desc.Dma32BitAddresses = TRUE;
+    desc.InterfaceType = PCIBus;
+    desc.MaximumLength = Bytes;
+    adapter = IoGetDmaAdapter((PDEVICE_OBJECT)Pdo, &desc, &registers);
+    if (adapter == NULL) return NULL;
+    memory = adapter->DmaOperations->AllocateCommonBuffer(adapter, Bytes, &logical, TRUE);
+    if (memory == NULL) {
+        adapter->DmaOperations->PutDmaAdapter(adapter);
+        return NULL;
+    }
+    RtlZeroMemory(memory, Bytes);
+    ThcHosts[i].Pdo = (PDEVICE_OBJECT)Pdo;
+    ThcHosts[i].Adapter = adapter;
+    *Physical = (ULONGLONG)logical.QuadPart;
+    return (UCHAR *)memory;
+}
+
+void ThcRelease(void *Pdo, ULONG Bytes, UCHAR *Memory, ULONGLONG Physical)
+{
+    PHYSICAL_ADDRESS logical;
+    int i = ThcHost(Pdo);
+
+    if (i < 0 || ThcHosts[i].Kept) return;
+    logical.QuadPart = (LONGLONG)Physical;
+    ThcHosts[i].Adapter->DmaOperations->FreeCommonBuffer(ThcHosts[i].Adapter, Bytes, logical, Memory, TRUE);
+    ThcHosts[i].Adapter->DmaOperations->PutDmaAdapter(ThcHosts[i].Adapter);
+    ThcHosts[i].Pdo = NULL;
+    ThcHosts[i].Adapter = NULL;
+}
+
+void ThcKeep(void *Pdo)
+{
+    int i = ThcHost(Pdo);
+
+    if (i < 0 || ThcHosts[i].Kept) return;
+    ThcHosts[i].Kept = TRUE;
+    ObReferenceObject(ThcHosts[i].Pdo);     /* no other device gets its address */
+    ThcDriver->DriverUnload = NULL;
+}
+#endif
+
 static VOID NTAPI InterfaceReference(PVOID Context)
 {
     ObReferenceObject(Context);
@@ -275,6 +369,9 @@ static void InventoryPci(void)
                     continue;
                 }
                 cls = OsPciRead(b, d, f, 8, 4) >> 8;
+#ifdef PLAT_THC
+                if (ThcMatch(id)) I2cPciRemember(b, d, f);
+#endif
                 if (I2cPciMatch(id, cls) || (cls >> 8) == 0x0C80)
                     I2cPciRemember(b, d, f);
                 if (!fn && !(OsPciRead(b, d, f, 0x0E, 1) & 0x80)) break;
@@ -294,16 +391,34 @@ static void Init(PDRIVER_OBJECT Drv)
     I2cControllerSetAcpiPresent((BOOLEAN)!acpiAbsent);
     if (acpi != NULL) ObDereferenceObject(acpi);
     PlatClaimSetDriver(Drv);
+#ifdef PLAT_THC
+    ThcDriver = Drv;
+#endif
     GpioSetClaim(PlatClaimGpioWindow);
     InventoryPci();
     while ((x = WdmNextActive(x)) != NULL) {
         I2C_DEVICE *dev = ControllerDevice(x);
 
+#ifdef PLAT_THC
+        if (dev->Thc) continue;             /* after the others: it takes no place from them */
+#endif
         dev->Controller = I2cControllerAssign(dev->Base, dev->Registers, dev->Length,
                                               dev->PciKey, dev->Device, dev->Kind, dev->Clock);
         if (dev->Controller < 0)
             UsbLog(LOG_INFO, "i2c: assigned window has no usable DesignWare controller\n");
     }
+#ifdef PLAT_THC
+    while ((x = WdmNextActive(x)) != NULL) {
+        I2C_DEVICE *dev = ControllerDevice(x);
+
+        if (!dev->Thc) continue;
+        dev->Controller = I2cControllerAssignThc(dev->Base, dev->Registers, dev->Length,
+                                                 dev->PciKey, dev->Device, x->Pdo);
+        /* a removal that came before the index was there */
+        KeMemoryBarrier();
+        if (dev->Absent) I2cControllerGone(dev->Controller);
+    }
+#endif
     I2cControllerInit();
     if (I2cControllerBus.Inventory(&controllers, &candidates, &fallback) != I2C_OK) return;
 
@@ -355,8 +470,14 @@ static void Shutdown(void)
     AcpiShutdown();
 }
 
+#ifdef PLAT_THC
+#define CONTROLLER_GONE ControllerGone
+#define THC_PCI(Id) CONTROLLER(L"PCI\\VEN_8086&DEV_" DW_WIDE(#Id))
+#else
+#define CONTROLLER_GONE NULL
+#endif
 #define CONTROLLER(Id) { Id, WDM_BUS, sizeof(I2C_DEVICE), NULL, ControllerStart, \
-                         ControllerStop, ControllerSleep, ControllerWake, NULL },
+                         ControllerStop, ControllerSleep, ControllerWake, NULL, CONTROLLER_GONE },
 #define DW_PCI(Id, Mhz) CONTROLLER(L"PCI\\VEN_8086&DEV_" DW_WIDE(#Id))
 #define DW_OLD(Id) DW_PCI(Id, 0)
 #define DW_ACPI(Id, Kind, Mhz) CONTROLLER(L"ACPI\\" DW_WIDE(#Id))

@@ -48,6 +48,12 @@ static VOID FakeI2cFreeIrp(PIRP Irp) { free(Irp); }
 static SIZE_T FakeCompareMemory(const VOID *A, const VOID *B, SIZE_T Size)
 { return memcmp(A, B, Size) == 0 ? Size : 0; }
 
+#ifdef PLAT_THC
+#define IoGetDmaAdapter FakeGetDmaAdapter
+static PDMA_ADAPTER FakeGetDmaAdapter(PDEVICE_OBJECT Pdo, DEVICE_DESCRIPTION *Desc, PULONG Registers);
+#undef KeMemoryBarrier
+#define KeMemoryBarrier() ((void)0)
+#endif
 #define PlatImage I2cImage
 #define WdmRoles I2cRoles
 #define WdmEnumerators I2cEnumerators
@@ -227,6 +233,109 @@ int I2cControllerAssign(ULONGLONG RawBase, UCHAR *Registers, ULONG Length,
     AssignedCalls++;
     return 0;
 }
+
+#ifdef PLAT_THC
+static ULONG Adapters, AdaptersPut, Buffers, BuffersFreed, ThcAssigned, ThcWentAway;
+static BOOLEAN BufferFails;
+static UCHAR CommonBuffer[2][64];
+static PVOID ThcPdoSeen;
+
+static VOID FakePutAdapter(PDMA_ADAPTER A) { (void)A; AdaptersPut++; }
+static PVOID FakeAllocateCommon(PDMA_ADAPTER A, ULONG Bytes, PPHYSICAL_ADDRESS Logical, BOOLEAN Cached)
+{
+    (void)A;
+    Check(Bytes == sizeof(CommonBuffer[0]) && Cached, "THC asks for one cached buffer");
+    if (BufferFails) return NULL;
+    Logical->QuadPart = 0x1000;
+    memset(CommonBuffer[Buffers & 1], 0xEE, Bytes);
+    return CommonBuffer[Buffers++ & 1];
+}
+static VOID FakeFreeCommon(PDMA_ADAPTER A, ULONG Bytes, PHYSICAL_ADDRESS Logical, PVOID Memory, BOOLEAN Cached)
+{
+    (void)A; (void)Cached;
+    Check(Bytes == sizeof(CommonBuffer[0]) && Logical.QuadPart == 0x1000 && Memory != NULL, "THC gives back what it took");
+    BuffersFreed++;
+}
+static PDMA_ADAPTER FakeGetDmaAdapter(PDEVICE_OBJECT Pdo, DEVICE_DESCRIPTION *Desc, PULONG Registers)
+{
+    static DMA_OPERATIONS operations = { sizeof(operations), FakePutAdapter, FakeAllocateCommon, FakeFreeCommon };
+    static DMA_ADAPTER adapter = { 1, sizeof(adapter), &operations };
+
+    (void)Pdo; (void)Registers;
+    Check(Desc->Master && Desc->Dma32BitAddresses && Desc->InterfaceType == PCIBus, "THC is a bus master below 4 GB");
+    Adapters++;
+    return &adapter;
+}
+
+BOOLEAN ThcMatch(ULONG Id) { return (BOOLEAN)(Id == 0xA8488086UL); }
+int I2cControllerAssignThc(ULONGLONG RawBase, UCHAR *Registers, ULONG Length, ULONG PciKey, USHORT Device, void *Pdo)
+{
+    (void)RawBase; (void)Registers; (void)Length; (void)PciKey; (void)Device;
+    ThcPdoSeen = Pdo;
+    ThcAssigned++;
+    return 1;
+}
+void I2cControllerGone(int Controller)
+{
+    if (Controller == 1) ThcWentAway++;
+}
+
+static void CheckThcHost(void)
+{
+    DEVICE_OBJECT one = { 0 }, two = { 0 }, three = { 0 };
+    DRIVER_OBJECT driver = { 0 };
+    ULONGLONG at = 0;
+    UCHAR *memory;
+    LONG refs = References;
+
+    ThcDriver = &driver;
+    driver.DriverUnload = Unload;
+    Check(WdmFindRole(L"PCI\\VEN_8086&DEV_A848\0", sizeof(L"PCI\\VEN_8086&DEV_A848\0")) != NULL &&
+          WdmFindRole(L"PCI\\VEN_8086&DEV_A849\0", sizeof(L"PCI\\VEN_8086&DEV_A849\0")) == NULL,
+          "THC roles are those of I2C mode");
+    BufferFails = TRUE;
+    Check(ThcAllocate(&one, sizeof(CommonBuffer[0]), &at) == NULL && AdaptersPut == 1, "no memory: the adapter goes back");
+    BufferFails = FALSE;
+    memory = ThcAllocate(&one, sizeof(CommonBuffer[0]), &at);
+    Check(memory != NULL && at == 0x1000 && !memory[0] && !memory[63], "a cleared buffer");
+    Check(ThcAllocate(&one, sizeof(CommonBuffer[0]), &at) == NULL && Adapters == 2, "one for each function");
+    ThcRelease(&one, sizeof(CommonBuffer[0]), memory, at);
+    Check(BuffersFreed == 1 && AdaptersPut == 2, "freed while the engines never ran");
+    memory = ThcAllocate(&one, sizeof(CommonBuffer[0]), &at);
+    Check(driver.DriverUnload != NULL && References == refs, "the image can still go");
+    ThcKeep(&one);
+    ThcKeep(&one);
+    Check(driver.DriverUnload == NULL && References == refs + 1, "kept: the image stays, and the device object, once");
+    ThcRelease(&one, sizeof(CommonBuffer[0]), memory, at);
+    Check(BuffersFreed == 1 && AdaptersPut == 2, "and nothing of it is given back any more");
+    Check(ThcAllocate(&two, sizeof(CommonBuffer[0]), &at) != NULL && ThcAllocate(&three, sizeof(CommonBuffer[0]), &at) == NULL,
+          "two functions at most");
+    ThcRelease(&two, sizeof(CommonBuffer[0]), CommonBuffer[0], at);
+    FakeDeref(&one);                    /* the fixture counts to 0 at its end */
+    memset(ThcHosts, 0, sizeof(ThcHosts));
+}
+
+/* The index of a THC reaches its removal whichever comes first. */
+static void CheckThcGone(WDM_EXT *Ctrl)
+{
+    I2C_DEVICE *dev = ControllerDevice(Ctrl), saved = *dev;
+    ULONG calls = AssignedCalls;
+
+    CheckThcHost();
+    dev->Thc = TRUE;
+    I2cRoleInit(&DriverObject);
+    Check(ThcAssigned == 1 && AssignedCalls == calls && ThcPdoSeen == Ctrl->Pdo && dev->Controller == 1 && !ThcWentAway,
+          "a THC is assigned with its device object");
+    ControllerGone(Ctrl);
+    Check(ThcWentAway == 1 && dev->Absent, "its removal is told at once");
+    I2cRoleInit(&DriverObject);
+    Check(ThcWentAway == 2, "and again where the index came after it");
+    dev->Thc = FALSE;
+    ControllerGone(Ctrl);
+    Check(ThcWentAway == 2, "an LPSS controller is not asked");
+    *dev = saved;
+}
+#endif
 
 BOOLEAN I2cControllerChild(int ControllerIndex, int Candidate, UCHAR *Address)
 {
@@ -467,6 +576,9 @@ static void CheckI2cStart(BOOLEAN Shutdown, BOOLEAN Asleep, BOOLEAN Gone)
           "I2C refuses the child interface while a departing parent is still active");
     ctrl->Gone = FALSE;
     CheckI2cIdentity(child, ctrl);
+#ifdef PLAT_THC
+    if (!ThcAssigned) CheckThcGone(ctrl);
+#endif
 
     before = NextPower;
     Send(parent, IRP_MJ_POWER, IRP_MN_SET_POWER, DevicePowerState, PowerDeviceD3, NULL);

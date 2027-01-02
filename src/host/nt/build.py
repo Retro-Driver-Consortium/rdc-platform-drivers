@@ -178,7 +178,7 @@ def env():
 USB_HELPERS = {
     "UsbDebugLevel", "UsbMemCpy", "UsbMemSet", "UsbMemCmp",
     "UsbVFormat", "UsbFormat", "UsbLog", "UsbPollWantMs",
-    "UsbPciRelocateBar", "UsbPciRelocateAll",
+    "UsbPciRelocateBar", "UsbPciRelocateAll", "UsbPciHoleBottom",
 }
 
 

@@ -26,6 +26,7 @@ typedef struct _WDM_ROLE {
     void (*Suspend)(WDM_EXT *X);
     void (*Resume)(WDM_EXT *X);
     NTSTATUS (*Ioctl)(WDM_EXT *X, PIRP Irp);
+    void (*Gone)(WDM_EXT *X);           /* surprise removal, before anything else, no lock held */
 } WDM_ROLE;
 
 struct _WDM_EXT {

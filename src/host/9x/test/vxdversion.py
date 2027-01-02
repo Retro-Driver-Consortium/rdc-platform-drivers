@@ -35,6 +35,51 @@ def read_version(data):
     raise ValueError("RT_VERSION id 1 missing")
 
 
+def read_version_texts(data):
+    """The StringFileInfo texts, each block walked by the lengths it states."""
+    start = read_version(data)[1] - 20
+    texts = {}
+
+    def block(at, end, depth):
+        length, value_size = struct.unpack_from("<HH", data, at)
+        if length < 5 or at + length > end:
+            raise ValueError("version block length outside its parent")
+        stop = at + length
+        key_end = data.index(b"\0", at + 4, stop)
+        key = data[at + 4:key_end].decode("ascii")
+        value = start + ((key_end + 4 - start) & ~3)
+        if value_size and value + value_size > stop:
+            raise ValueError("version value outside its block: " + key)
+        if depth == 3 and path[1] == "StringFileInfo":
+            text = data[value:value + value_size]
+            if b"\0" not in text:
+                raise ValueError("version text without its end: " + key)
+            texts[key] = text.split(b"\0")[0].decode("ascii")
+        del path[depth:]
+        path.append(key)
+        child = start + ((value + value_size + 3 - start) & ~3)
+        while child + 5 <= stop:
+            child = start + ((block(child, stop, depth + 1) + 3 - start) & ~3)
+        return stop
+
+    path = []
+    block(start, start + struct.unpack_from("<H", data, start)[0], 0)
+    return texts
+
+
+def check_version_texts(data, name):
+    (ms, ls), _ = read_version(data)
+    number = "%d.%d.%d.%d" % (ms >> 16, ms & 0xffff, ls >> 16, ls & 0xffff)
+    texts = read_version_texts(data)
+    description = texts.pop("FileDescription", "")
+    if not description.startswith("PLAT platform driver for Windows "):
+        raise ValueError("unexpected file description")
+    if texts != {"CompanyName": "Retro Driver Consortium", "ProductName": "rdc-platform-drivers",
+                 "InternalName": name, "OriginalFilename": name,
+                 "FileVersion": number, "ProductVersion": number}:
+        raise ValueError("unexpected version texts: %r" % texts)
+
+
 REDUCED = (2, 0)
 CLIENT_FREE = (3, 0)
 STEP_A_IMAGES = {"PLAT.VXD": ((2, 0x10000), 0x80000032)}
@@ -303,8 +348,13 @@ def check_step_a(images, ids, self_test, client_free=False, link_map=None):
             corrupt[signature] ^= 1
             rejected(read_version, corrupt)
             rejected(read_version, data[:signature])
+            for old, new in ((b"Consortium\0", b"ConsortiumX"), (b"Retro", b"Metro"), (b"CompanyName", b"CompanyNone")):
+                if data.count(old) != 1:
+                    raise ValueError("version text to alter is not there once")
+                rejected(check_version_texts, data.replace(old, new), image.name.upper())
         try:
             check_file_version(data, expected)
+            check_version_texts(data, image.name.upper())
             if client_free:
                 word = check_service0_word(data, word, bus_interface, is_386)
                 if self_test:

@@ -27,6 +27,29 @@ target address becomes one PLATI2C\HID child with a local HID& instance
 ID. The driver uses firmware resources for discovery and does not probe
 unlisted addresses. Only kernel clients can query the bus interface.
 
+## Intel Touch Host Controller
+
+Computers with Intel Lunar Lake and later processors can have a touch
+screen and pen behind a Touch Host Controller instead of an I2C controller.
+The amd64 build drives it where the firmware runs it in I2C mode (PCI ids
+A848, A84A, E348, E34A, E448, E44A, 4D48, 4D4A, D348 and D34A). SPI mode and
+older processors are left alone.
+
+This support is experimental. It was tested on an emulated controller only,
+never on such a computer. Limits:
+
+- After standby or hibernation the input can stay away until Windows
+  restarts, where the device needs the reset that the firmware offers as
+  `_RST`. The driver does not run it.
+- A device that does not finish its reset is not supported. At the start and
+  after standby the driver waits up to 5 seconds for it, four times in about
+  40 seconds, and then gives it up until the next wake or restart. Other
+  I2C touch devices of the same computer do not respond during these waits,
+  and standby can take that much longer.
+- Once it has started, the driver stays loaded until Windows restarts. It
+  keeps 168 KB for each controller.
+- One program at a time can open the device.
+
 ## Settings
 
 Set DWORDs under

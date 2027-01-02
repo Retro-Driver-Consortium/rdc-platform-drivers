@@ -9,7 +9,7 @@ What each driver in the source is for, which systems it is built for and how it 
 | `win4g` | PCI resources (64-bit BARs, bridge windows) the firmware put above 4 GB: moved below 4 GB at boot | 95, 98, ME | Yes: `WIN4G.VXD` |
 | `pcirelocnt` | The same move, for 32-bit NT without PAE | NT 3.1 to 4.0, 2000, XP | No |
 | `i2chid` | HID over I2C touchpads and touch screens on Intel LPSS and AMD DesignWare I2C controllers, found in ACPI | DOS, 3.x, 95, 98, ME | No |
-| `i2chidnt` | DesignWare I2C controllers, ACPI and AML discovery, GPIO and the kernel bus interface | NT 3.1 to 4.0, 2000, XP; x64 from XP | No |
+| `i2chidnt` | DesignWare I2C controllers, ACPI and AML discovery, GPIO and the kernel bus interface; on x64 also Intel's Touch Host Controller in I2C mode | NT 3.1 to 4.0, 2000, XP; x64 from XP | No |
 | `smbtp` | Synaptics RMI4 (InterTouch) and ELAN touchpads on the Intel i801 SMBus | DOS, 3.x, 95, 98, ME | No |
 | `ps2tp` | PS/2 mouse (wheel, 5 buttons) and Synaptics and ELAN touchpads on the 8042 | 3.x, 95, 98, ME | No |
 

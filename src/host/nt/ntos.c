@@ -368,9 +368,10 @@ static ULONG PciPortAccess(UCHAR Bus, UCHAR Dev, UCHAR Fn, ULONG Off, ULONG Val,
     ULONG addr = 0x80000000UL | ((ULONG)Bus << 16) | ((ULONG)(Dev & 31) << 11) | ((ULONG)(Fn & 7) << 8) | (Off & 0xFC);
     PUCHAR data = (PUCHAR)(ULONG_PTR)(0xCFC + (Off & 3));
     KIRQL old;
-    ULONG v = 0xFFFFFFFF;
+    ULONG v = 0xFFFFFFFF, was;
 
     KeAcquireSpinLock(&PciLock, &old);
+    was = READ_PORT_ULONG((PULONG)(ULONG)0xCF8);    /* of another driver that this one interrupts */
     WRITE_PORT_ULONG((PULONG)(ULONG)0xCF8, addr);
     if (Write) {
         if (Size == 1) {
@@ -389,7 +390,7 @@ static ULONG PciPortAccess(UCHAR Bus, UCHAR Dev, UCHAR Fn, ULONG Off, ULONG Val,
             v = READ_PORT_ULONG((PULONG)data);
         }
     }
-    WRITE_PORT_ULONG((PULONG)(ULONG)0xCF8, 0);
+    WRITE_PORT_ULONG((PULONG)(ULONG)0xCF8, was);
     KeReleaseSpinLock(&PciLock, old);
     return v;
 }
